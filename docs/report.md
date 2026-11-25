@@ -86,7 +86,7 @@ G 重測時，人工重開 CDC 後**沒有任何 resume 呼叫**，stream 約 50
 
 ### 4.6 `FAILED_PERMANENTLY` 與 RunStream
 
-停用並重建 capture instance（處理加欄位的方式）會在約 36 秒內讓 stream `FAILED_PERMANENTLY`（`SQLSERVER_CDC_LOST_RECORDS`）。一般 resume 無效，但 **RunStream（console 的 Recover）**從最新位置重新開始，41 秒恢復，之後需 backfill。gcloud 沒有對應指令，要用 API 或 console。
+停用並重建 capture instance（處理加欄位的方式）會在約 36 秒內讓 stream `FAILED_PERMANENTLY`（`SQLSERVER_CDC_LOST_RECORDS`）。一般 resume 無效，但 **RunStream**（console 的 Recover）從最新位置重新開始，41 秒恢復，之後需 backfill。gcloud 沒有對應指令，要用 API 或 console。
 
 ### 4.7 其他
 
@@ -118,7 +118,29 @@ G 重測時，人工重開 CDC 後**沒有任何 resume 呼叫**，stream 約 50
 
 backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更新）。完成後刪除 `source_timestamp` 早於 backfill 開始時間的列，即為來源已不存在的資料。可行的話，A3 / B1 都不會造成 BigQuery 空窗。
 
-### 5.4 決策流程（依客戶回覆）
+### 5.4 修復策略：整個重來 vs 逐表修復
+
+原則：**知道是哪幾張表出問題就逐表修復（層級 2）；全部受影響或無法確定時整個重來（層級 3）**。客戶目前的作法（G）所有表都受影響，**建議整個重來**；這與主管提出的「CDC 中斷接回後整個 dataset 重來」方向一致，差別在下列做法細節。
+
+| 情況 | 建議 | 理由 |
+|---|---|---|
+| G（整個 DB 重建） | 整個重來 | 所有表都需 backfill，逐表與整批工作量相同，整批較簡單、不會遺漏 |
+| F1 / F2 / F3（少數表） | 逐表修復 | 其他表正常；全部 backfill 浪費時間、費用與來源負載 |
+| 範圍不明、逐表修復後比對仍不一致 | 整個重來 | 最後保險 |
+| A / B / C / D（連線類） | 不需要 | Datastream 自動重試 / resume，CDC 保留變更，實測逐筆一致 |
+
+整個重來的步驟：
+
+1. **先重開來源 CDC**（`sql/02_enable_cdc.sql`、`sql/05_reenable_cdc.sql MODE=fix`）。只砍 BigQuery 無法修好 CDC，之後的變更仍進不來。
+2. **`TRUNCATE` 每張 BigQuery 表，不要 `DROP` 整個 dataset**。
+3. 對所有 object backfill（迴圈呼叫 `start_backfill_job`；大量表時注意 `max_concurrent_backfill_tasks`）。
+4. 逐筆或筆數比對。
+
+`TRUNCATE` 表與 `DROP` dataset 的資料結果相同，但 `DROP` dataset 會遺失 dataset 層級 IAM、建在上面的 view / 排程查詢 / 授權 view，以及表的分區與 clustering 設定（Datastream 重建時用預設值）；`TRUNCATE` 全部保留（F1 實測 Datastream 管理的表可以直接 `TRUNCATE`）。
+
+`TRUNCATE` 到 backfill 完成之間 BigQuery 為空或不完整。若 5.3「不清表的 backfill」可行，步驟 2 改為 backfill 完成後刪除 `source_timestamp` 早於 backfill 開始時間的列，下游在修復期間不中斷。
+
+### 5.5 決策流程（依客戶回覆）
 
 ```
 客戶願意改流程？
