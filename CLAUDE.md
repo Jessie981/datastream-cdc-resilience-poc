@@ -78,6 +78,7 @@ Cloud Scheduler ──(OIDC)──▶ Cloud Run 監控服務
 │   ├── 05_reenable_cdc.sql   # 恢復用：檢查並重開 DB / table CDC、重建 capture instance
 │   └── 06_scenario_g.sql     # 製造情境 G（DROP DATABASE → 重建 DB、表、資料）
 ├── monitor-app/          # Cloud Run 程式 + Dockerfile
+├── ops/                  # 維運工具（cdc_resync.sh：整個重來）
 └── docs/
     └── scenarios.md      # 斷線情境測試步驟、手動恢復手冊、比對查詢、紀錄表
 ```
@@ -254,4 +255,5 @@ Cloud Scheduler ──(OIDC)──▶ Cloud Run 監控服務
    - ② 監控程式自動 backfill：`DATA_GAP`、F2 新表（開 CDC 後 Datastream 發現 object）；無狀態判斷用 object 的 backfill job 開始 / 結束時間；加 `AUTO_REPAIR` 總開關（預設關）；監控 SA 的 BigQuery 權限改為 `cdc_poc` dataset 層級 dataEditor
    - ③ 自動重開 CDC（G、F1，需 sysadmin / `sqlserver`）**暫不做**，等客戶回覆權限與規模；人工跑 `sql/02` 或 `sql/05 MODE=fix` 即可，其餘由監控程式完成（= B2 的實作）
    - F3 維持人工（重建 capture instance 會 `FAILED_PERMANENTLY`）
+   - **整個重來工具 `ops/cdc_resync.sh`**（使用者要求，2026-11-25）：CDC 接回來時，主動清空 BigQuery 並讓 Datastream 全部重新同步。流程：檢查來源 DB / 表 CDC（沒開就停，提示跑 `sql/02` 或 `sql/05`）→ 列出要清空的 BQ 表並確認 → `TRUNCATE` dataset 內所有 `dbo_*` 表（**不刪 dataset**：Datastream 寫入目標是這個 dataset，刪了同步會失敗，且會遺失權限 / view）→ 對所有 stream object backfill 並等待完成 → 逐表比對筆數。先做腳本（A），實測後再包成 Claude Code skill（B）；交給客戶時做成 Cloud Run Job（C，= B2 一鍵修復）。腳本已寫好、**待開機實測**
 

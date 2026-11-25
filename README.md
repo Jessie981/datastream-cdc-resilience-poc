@@ -21,6 +21,7 @@ Datastream CDC 斷線偵測與自動恢復 PoC。
 | 刪掉後要再測 | 「幫我重建 PoC」 | `/poc-power rebuild` |
 | 跑 SQL 腳本 | 「幫我跑 sql/0X」 | 見下方「執行 SQL 腳本」 |
 | 比對兩邊資料有沒有漏 | 「幫我比對筆數」 | 見下方「比對 SQL Server 與 BigQuery」 |
+| CDC 接回來後，BigQuery 整個重來 | 「幫我整個重新同步」 | `ops/cdc_resync.sh`（見下方「整個重來」） |
 | gcloud / Terraform 出現 `Reauthentication failed` | — | `gcloud auth login` 和 `gcloud auth application-default login` |
 | Terraform 出現 403 / VPC Service Controls | — | `export GOOGLE_CLOUD_QUOTA_PROJECT=techcenter-dev` |
 
@@ -68,6 +69,7 @@ Cloud Scheduler ──(OIDC)──▶ Cloud Run 監控服務 (monitor-app)
 │   ├── 05_reenable_cdc.sql # 恢復用：重開 DB / table CDC、重建 capture instance
 │   └── 06_scenario_g.sql  # 製造情境 G（整個 DB 刪除後重建）
 ├── monitor-app/           # Cloud Run 監控程式（Python 3.12）+ Dockerfile
+├── ops/                   # 維運工具（cdc_resync.sh：CDC 接回來時整個重來）
 └── docs/
     └── scenarios.md       # 斷線情境測試步驟、比對查詢與紀錄表
 ```
@@ -209,6 +211,35 @@ BigQuery 資料新鮮度是 60 秒，剛寫入的資料要等約 1 分鐘才看�
 | `06_scenario_g.sql` | 製造情境 G（整個 DB 刪除後重建） | `sql -i sql/06_scenario_g.sql` |
 
 `01`、`02`、`05` 可重複執行。
+
+## 整個重來（ops/cdc_resync.sh）
+
+CDC 接回來時（例如來源整個 DB 重建、重開 CDC 之後），**清空 BigQuery 並讓 Datastream 全部重新同步**，最後比對筆數。
+
+```bash
+# 在 repo 根目錄；Cloud SQL 要開機（/poc-power on）
+ops/cdc_resync.sh --dry-run   # 先看計畫，不做任何變更
+ops/cdc_resync.sh             # 執行（清空前會詢問確認）
+```
+
+腳本會依序：
+
+1. **檢查來源 CDC**：DB 層或任何表沒開 CDC 就停下來，並提示要跑哪支 SQL（`sql/02_enable_cdc.sql` 或 `sql/05_reenable_cdc.sql MODE=fix`），**不會清 BigQuery**
+2. 確認 stream 是 `RUNNING`（`PAUSED` 會先 resume；`FAILED` 會等 Datastream 自動恢復）
+3. 列出要清空的表、要重新同步的表，**詢問確認**
+4. 清空 BigQuery `cdc_poc` 中所有 `dbo_*` 表（**不刪除 dataset**）
+5. 對所有表 backfill，等全部完成
+6. 比對每張表的筆數（無主鍵的表會標示 append-only，不比對）
+
+| 常見狀況 | 意思 | 解法 |
+|---|---|---|
+| `Cloud SQL 狀態是 STOPPED` | 沒開機 | `/poc-power on` |
+| `DB 層 CDC 沒有開` / `monitor 帳號進不了 pocdb` | 來源 DB 重建後還沒修 | 照提示跑 `sql/02_enable_cdc.sql` |
+| `以下表沒有開 CDC` | 有表被重建或新增 | 照提示跑 `sql/05_reenable_cdc.sql MODE=fix` |
+| `Datastream 還沒發現的表` | 剛開 CDC 的新表 | 等約 1 分鐘再跑一次 |
+| 最後有表 `❌ 不一致` | 來源還在持續寫入，或同步有問題 | 等 1–2 分鐘再比對；仍不一致看 Datastream object 錯誤 |
+
+> 狀態：腳本已完成，前置檢查已驗證；**完整流程待開機實測**。
 
 ## 監控程式（monitor-app）
 
