@@ -121,7 +121,25 @@ case "$S_STATE" in
       [ "$S_STATE" = "RUNNING" ] || die "resume 後 stream 仍是 $S_STATE"
     fi
     ;;
-  FAILED_PERMANENTLY) die "Stream 是 FAILED_PERMANENTLY，要先用 RunStream 恢復（見 docs/report.md 附錄 A）" ;;
+  FAILED_PERMANENTLY)
+    # G 實測：DB 重建時 CDC 變更紀錄被刪除，Datastream 恢復後可能判定 SQLSERVER_CDC_LOST_RECORDS。
+    # 整個重來本來就會全部重新同步，遺失的變更不影響結果 → RunStream 從最新位置開始即可。
+    # gcloud 沒有 RunStream 指令，改用 REST API。
+    if [ "$DRY" = 1 ]; then log "  （dry-run：實際執行時會先用 RunStream 從最新位置恢復 stream）"
+    else
+      log "  Stream 是 FAILED_PERMANENTLY → RunStream（從最新位置開始；接著會全部重新同步）"
+      curl -sS -f -X POST \
+        -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+        -H "x-goog-user-project: $PROJECT" \
+        -H "Content-Type: application/json" \
+        -d '{"cdcStrategy":{"mostRecentStartPosition":{}}}' \
+        "https://datastream.googleapis.com/v1/projects/${PROJECT}/locations/${REGION}/streams/${STREAM}:run" >/dev/null \
+        || die "RunStream 呼叫失敗"
+      for i in $(seq 1 20); do sleep 15; S_STATE="$(stream_state)"; [ "$S_STATE" = "RUNNING" ] && break; done
+      [ "$S_STATE" = "RUNNING" ] || die "RunStream 後 stream 仍是 $S_STATE"
+      log "  ✅ Stream 已恢復 RUNNING"
+    fi
+    ;;
   *) die "Stream 狀態 $S_STATE 無法處理" ;;
 esac
 
@@ -187,12 +205,12 @@ done <<< "$BACKFILL_LIST"
 log "等待 backfill 完成（最多 $((BACKFILL_TIMEOUT_SEC / 60)) 分鐘）"
 START_TS=$(date +%s)
 while :; do
-  STATES="$(gcloud datastream objects list --stream="$STREAM" --location="$REGION" --project="$PROJECT" \
-    --format='value(name.basename(),backfillJob.state)')"
+  # 注意：objects list 的結果不含 backfillJob（實測永遠是空的），必須逐一 describe
   pending=0; failed=""
   while read -r oid tbl; do
     [ -n "$oid" ] || continue
-    st="$(printf '%s\n' "$STATES" | awk -v o="$oid" '$1==o{print $2}')"
+    st="$(gcloud datastream objects describe "$oid" --stream="$STREAM" --location="$REGION" \
+      --project="$PROJECT" --format='value(backfillJob.state)')"
     case "$st" in
       COMPLETED) ;;
       FAILED) failed="${failed} ${tbl}" ;;

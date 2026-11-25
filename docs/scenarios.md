@@ -218,6 +218,36 @@ Datastream 回報的錯誤代碼 / 訊息，常常**不是真正的原因**。�
 
 ---
 
+## 整個重來工具 `ops/cdc_resync.sh` 實測（搭配情境 G，2026-11-25）
+
+**目的**：驗證主管提出的「CDC 接回來時整個重來」可以用一支工具完成（Phase 7 步驟 1）。
+
+| 時間（台灣） | 事件 |
+|---|---|
+| 18:11 | 開機、stream `RUNNING` |
+| 18:12:05 | 情境 G（DB 刪除重建）完成，寫入 5 筆 |
+| 18:12:05 | **`cdc_resync.sh --dry-run`（來源尚未修復）→ 正確停止**：「DB 層 CDC 沒有開，請先執行 sql/02」，BigQuery 未被動到 |
+| 18:12:3x | 人工 `sql/02_enable_cdc.sql`（扮演客戶端重開 CDC） |
+| 18:12:43 | 第一次執行 `--yes`：清空 4 張 `dbo_*` 表、backfill 2 張表 |
+| 18:13:06 | **stream `FAILED_PERMANENTLY`**（`SQLSERVER_CDC_LOST_RECORDS`，`dbo_heartbeat`） |
+| 18:13:24 | backfill 其實已完成，但腳本一直顯示「進行中」→ **發現 bug**：`gcloud datastream objects list` 不回傳 `backfillJob`，必須逐一 `describe`；修正 |
+| 18:23:11 | 修正後重跑：腳本偵測到 `FAILED_PERMANENTLY` 並停止 → 加入 RunStream（REST API，從最新位置）處理 |
+| 18:23:40 | 第三次執行 `--yes` |
+| 18:24:05 | RunStream 後 stream `RUNNING`（18 秒） |
+| 18:24:30 | 清空 4 張表完成 |
+| 18:24:56 | backfill 完成（21 秒） |
+| **18:26:43** | **比對一致**：orders 878 / 878、heartbeat 0 / 0。全程約 3 分鐘 |
+
+**發現**
+
+1. **工具可行**：來源 CDC 重開後，「RunStream（如需要）→ 清空 → 全部 backfill → 比對」一支指令完成，約 3 分鐘（PoC 資料量）。
+2. **前置檢查有效**：來源未修復時不會動 BigQuery。
+3. **情境 G 也可能導致 `FAILED_PERMANENTLY`**：DB 重建時 CDC 被關閉、變更紀錄被刪除，Datastream 恢復後判定 `SQLSERVER_CDC_LOST_RECORDS`（上次 G 重測沒有發生，這次發生，**非每次都會**）。整個重來本來就全部重新同步，RunStream 從最新位置開始即可，不影響資料正確性。
+4. **`gcloud datastream objects list` 不含 backfill 狀態**，要用 `objects describe`（先前測試的等待迴圈也受影響，只是當時沒發現）。
+5. 來源已不存在的表（`customers`、`events_nopk`）在 BigQuery 被清空為空表。
+
+---
+
 ## 情境 F4：沒有 primary key 的表（2026-11-25）
 
 **背景**：使用者提出客戶可能有忘記設 PK 的表。SQL Server CDC 本身不需要 PK，但 BigQuery merge 模式靠 PK 對應更新 / 刪除。

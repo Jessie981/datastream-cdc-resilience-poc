@@ -250,10 +250,16 @@ Cloud Scheduler ──(OIDC)──▶ Cloud Run 監控服務
    - 各情境實測結果：能否自動恢復、恢復耗時、資料遺漏 / 重複、BigQuery 停擺時間
    - 情境 G 建議：比較「改更新流程」「更新流程最後自動重建 CDC + backfill」「改整批匯入」的成本、複雜度、風險，給出推薦方案
    - 落地建議：哪些可全自動、哪些必須人工、人工部分的操作手冊
-7. Phase 7（規劃中，尚未開始，2026-11-25）：**監控程式自動修復（選項 A）**
-   - ① 實測「不清 BigQuery 表的 backfill」：backfill 後刪除 `datastream_metadata.source_timestamp` 早於 backfill 開始時間的列；不成立則退回「先 TRUNCATE 再 backfill」
-   - ② 監控程式自動 backfill：`DATA_GAP`、F2 新表（開 CDC 後 Datastream 發現 object）；無狀態判斷用 object 的 backfill job 開始 / 結束時間；加 `AUTO_REPAIR` 總開關（預設關）；監控 SA 的 BigQuery 權限改為 `cdc_poc` dataset 層級 dataEditor
-   - ③ 自動重開 CDC（G、F1，需 sysadmin / `sqlserver`）**暫不做**，等客戶回覆權限與規模；人工跑 `sql/02` 或 `sql/05 MODE=fix` 即可，其餘由監控程式完成（= B2 的實作）
+7. Phase 7（方向已調整，2026-11-25）：**對齊主管想法：CDC 接回來時自動整個重來**
+   - 背景：主管原意是「CDC 中斷、接回來時整個 dataset 重來」。原規劃的「逐表自動 backfill」（舊選項 A）較複雜且偏離，改為整個重來
+   - 目標流程：監控程式偵測 G → 等來源 CDC 重開（客戶重建腳本或人工跑 `sql/02`；GCP 端無 sysadmin 無法代做）→ **監控程式自動觸發整個重來**（清空 `cdc_poc` 的 `dbo_*` 表 → 全部 backfill → 比對筆數）
+   - 步驟：
+     1. 實測 `ops/cdc_resync.sh`（搭配情境 G）
+     2. 改寫成 Cloud Run Job（同樣邏輯：檢查 CDC → TRUNCATE → backfill → 等待 → 比對；不需要互動確認）
+     3. 監控程式在「DB 重建後 CDC 已接回」時觸發該 Job（加 `AUTO_RESYNC` 總開關，預設關；避免重複觸發：Job 執行中或最近 N 分鐘內已執行過就不觸發）
+     4. 端到端實測：DB 重建 → 人跑一支 SQL → 其餘全自動
+     5. 更新報告（正式版本 `docs/report-summary.md` + 線上版 + `docs/report.md`）：把「偵測 → 自動整個重來」寫成 Plan B 核心流程，補上工具說明
+   - 權限：監控 / Job 的 SA 需 `cdc_poc` dataset 層級 `bigquery.dataEditor`（TRUNCATE）、既有 Datastream Admin；DB 只需 monitor 唯讀帳號
+   - 不清表 backfill（避免 BQ 空窗）列為後續優化，不在本 Phase 必做
    - F3 維持人工（重建 capture instance 會 `FAILED_PERMANENTLY`）
-   - **整個重來工具 `ops/cdc_resync.sh`**（使用者要求，2026-11-25）：CDC 接回來時，主動清空 BigQuery 並讓 Datastream 全部重新同步。流程：檢查來源 DB / 表 CDC（沒開就停，提示跑 `sql/02` 或 `sql/05`）→ 列出要清空的 BQ 表並確認 → `TRUNCATE` dataset 內所有 `dbo_*` 表（**不刪 dataset**：Datastream 寫入目標是這個 dataset，刪了同步會失敗，且會遺失權限 / view）→ 對所有 stream object backfill 並等待完成 → 逐表比對筆數。先做腳本（A），實測後再包成 Claude Code skill（B）；交給客戶時做成 Cloud Run Job（C，= B2 一鍵修復）。腳本已寫好、**待開機實測**
-
+   - **整個重來工具 `ops/cdc_resync.sh`**（2026-11-25 **步驟 1 完成：搭配情境 G 實測成功，約 3 分鐘比對一致**；詳見 `docs/scenarios.md`。已處理 `FAILED_PERMANENTLY`（RunStream REST API，從最新位置）；`objects list` 不含 backfill 狀態，改逐一 `describe`）：檢查來源 DB / 表 CDC（沒開就停）→ 列出計畫並確認 → `TRUNCATE` 所有 `dbo_*` 表（不刪 dataset：Datastream 寫入目標是這個 dataset，刪了同步會失敗，且會遺失權限 / view）→ backfill 並等待 → 比對筆數。支援 `--dry-run`、`--yes`
