@@ -1,0 +1,6 @@
+flask==3.1.*
+gunicorn==23.*
+google-cloud-datastream==1.*
+google-cloud-bigquery==3.*
+google-cloud-secret-manager==2.*
+cloud-sql-python-connector[pytds]==1.*

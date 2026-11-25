@@ -1,0 +1,200 @@
+# Datastream CDC 斷線偵測與自動恢復 PoC：分析報告（技術版）
+
+> 版本：2026-11-25 草稿。客戶回覆 [customer-questions.md](customer-questions.md) 後，更新「建議方案」的定案部分。
+> 詳細測試紀錄與時間線：[scenarios.md](scenarios.md)。給 PM / 客戶的精簡版另以分享文件提供。
+
+## 1. 摘要
+
+客戶環境：地端 SQL Server 透過 Datastream（CDC）同步到 BigQuery。客戶回報「更新資料後 CDC 會斷線」，實際作法是**每次更新都把整個資料庫刪除再重建**。
+
+本 PoC 以 Cloud SQL for SQL Server 模擬來源，重現 8 種情境（A、D、F1–F4、G 兩次），並部署 Cloud Run 監控程式驗證自動偵測與恢復。
+
+**主要結論**
+
+1. **客戶的作法（整個 DB 重建，情境 G）會造成「靜默的資料遺失」**：stream 約 30 秒失敗、恢復後看起來一切正常（無錯誤、最大 ID 相同），但重建後到 CDC 重開前寫入的資料不會進 BigQuery。只有比對筆數才發現，**一定要 backfill**。
+2. **表層級的變動（F1 刪表重建、F2 新增表、F3 加欄位、F4 無主鍵）Datastream 完全不會報錯**。資料默默地少了、多了、缺欄位或變成歷史紀錄格式。**只有監控程式的逐表檢查抓得到**。
+3. **網路斷線、人為暫停（A、D）可以全自動恢復，資料完整**，不需要 backfill（CDC 保留了斷線期間的變更）。
+4. **Datastream 在 `FAILED` 狀態下會每 5 秒自動重試**，原因排除後約 1 分鐘內自己恢復；但「自己恢復」不代表資料完整（見結論 1）。
+5. **Datastream 的錯誤代碼常常誤導**（例如網路被擋卻回報 `WRONG_HOSTNAME`），Datastream 自己的 log 與錯誤詳情才準確。
+6. **重建 CDC capture instance 會讓 stream 永久失敗**（`FAILED_PERMANENTLY`），要用 RunStream（Recover）才能恢復。
+
+**建議**：根本解法優先（A1：不刪 DB / 表，改用 `MERGE` 更新）；客戶不願調整時，採監控程式自動修復（B1）或偵測 + 一鍵修復（B2）。**不論哪個方案，監控程式都必須導入。**
+
+## 2. 測試環境
+
+| 元件 | 設定 |
+|---|---|
+| 來源 | Cloud SQL for SQL Server 2022 Standard，1 vCPU / 3.75 GB，Public IP + authorized networks |
+| CDC | change tables 模式（`sys.sp_cdc_enable_table`；Cloud SQL DB 層用 `msdb.dbo.gcloudsql_cdc_enable_db`） |
+| Datastream | 同步整個 `dbo` schema，BigQuery merge 模式，data freshness 60 秒，`backfill_all` |
+| BigQuery | 單一 dataset，表名 `dbo_<table>` |
+| 監控程式 | Cloud Run（Python 3.12），Cloud Scheduler 每 5 分鐘，resume 冷卻 10 分鐘，最小權限 SA |
+| 驗收標準 | 斷線期間持續寫入（INSERT / UPDATE / DELETE），恢復後 SQL Server 與 BigQuery **逐筆**一致 |
+
+IaC 全部以 Terraform 管理，可一鍵開關機 / 刪除 / 重建（`/poc-power`）。
+
+## 3. 情境結果總覽
+
+| 情境 | Datastream 是否察覺 | 監控程式 | 恢復方式 | 資料結果 |
+|---|---|---|---|---|
+| **A** 網路斷線（32 分鐘） | ✅ 約 25 秒 `FAILED`（錯誤代碼誤導：`WRONG_HOSTNAME`） | `STREAM_DOWN`，冷卻機制有效（32 分鐘 resume 3 次） | ✅ 全自動：網路恢復後約 30 秒 `RUNNING` | ✅ 951 筆逐筆一致，不需 backfill |
+| **D** 人為暫停（13 分鐘） | —（刻意暫停） | 冷卻 10 分鐘後自動 resume | ✅ 全自動：12.5 分鐘 | ✅ 421 筆逐筆一致，不需 backfill |
+| **G** 整個 DB 重建（客戶實況） | ✅ 約 30 秒 `FAILED`（`SQLSERVER_MISSING_DATABASE`，訊息誤導） | 判定 `G`、不亂 resume；恢復後 `DATA_GAP` 抓到缺口 | ⚠️ 部分自動：人工重開 CDC → Datastream 自己恢復 → 人工 backfill | ⚠️ 不 backfill 會**靜默缺資料**；backfill 後 873 筆一致 |
+| **F1** 表刪除重建 | ❌ **完全沒察覺** | 第一輪判定 `F` | ❌ 人工：重開 CDC → **清 BQ 表** → backfill | ⚠️ 不清 BQ 會**殘留 95 筆舊資料**；清表後 864 筆一致 |
+| **F2** 新增資料表 | ❌ **不知道新表存在** | 判定 `F`，開 CDC 後判定 `DATA_GAP` | ❌ 人工：開 CDC → backfill | ⚠️ 開 CDC 後**原有資料不會自動 backfill**；backfill 後 102 筆一致 |
+| **F3** 加欄位 | ❌ **完全沒察覺** | 判定 `F`（缺欄位） | ❌ 人工：重建 capture instance → **stream `FAILED_PERMANENTLY`** → RunStream → backfill | ⚠️ 筆數正確但新欄位不進 BQ；恢復後 BQ 自動加欄位，865 筆一致 |
+| **F4** 無主鍵的表 | ❌ 無錯誤 | 跳過（盲點） | —（非斷線） | ⚠️ **自動變 append-only**：來源 10 筆 → BQ 20 筆，直接查詢結果錯誤 |
+| B 帳密失效、C 來源停機、E 超過 retention | 未測 | | | B / C 預期與 A 相同（Datastream 自動重試）；E 只在 stream 停超過 CDC retention（預設 3 天）時發生 |
+
+## 4. 關鍵發現
+
+### 4.1 「恢復」不等於「資料完整」
+
+| 情境 | stream 狀態 | 實際資料 |
+|---|---|---|
+| G 恢復後 | `RUNNING`，無錯誤 | 缺 5 筆（最大 ID 卻相同） |
+| F1 | `RUNNING`，無錯誤 | 少了新資料、多了舊資料 |
+| F2 開 CDC 後 | `RUNNING`，無錯誤 | 缺原有的 100 筆 |
+| F3 | `RUNNING`，無錯誤 | 缺一整個欄位的值 |
+
+**只看 Datastream 狀態不夠**，必須比對資料（至少筆數，必要時逐筆）。只看最大 ID 會漏掉中間的缺口。
+
+### 4.2 Datastream 對表層級變動沒有任何告警
+
+F1–F4 觀察 11 分鐘以上，stream 與 object 都沒有錯誤。客戶 ETL 只要有刪表、加表、改欄位，就會默默出錯。監控程式的逐表 CDC 檢查（`is_tracked_by_cdc`、capture instance 欄位比對）是唯一的偵測手段。
+
+### 4.3 Datastream 會自動重試 `FAILED`
+
+G 重測時，人工重開 CDC 後**沒有任何 resume 呼叫**，stream 約 50 秒自己恢復；Datastream 的 log 顯示 `FAILED` 期間每 5 秒重試。
+
+- 監控程式的 resume 主要價值在 `PAUSED`（人為暫停不會自己恢復）
+- 情境 A 網路恢復後 30 秒就接上，很可能也是 Datastream 自己重試成功
+
+### 4.4 錯誤代碼會誤導
+
+| 情境 | 錯誤代碼 | 字面意思 | 真正原因 | 準確的資訊來源 |
+|---|---|---|---|---|
+| G | `SQLSERVER_MISSING_DATABASE` | 找不到資料庫 | DB 存在；使用者對應與 CDC 隨 DB 消失 | log：`Cannot open database ... The login failed` |
+| A | `WRONG_HOSTNAME` | 主機名稱錯誤 | 主機正確；IP 被防火牆擋 | 錯誤詳情：`Connect timed out ... not blocked by a firewall` |
+| F3 | `SQLSERVER_CDC_LOST_RECORDS` | 變更紀錄遺失 | 準確（capture instance 被停用） | — |
+
+### 4.5 BigQuery 資料殘留
+
+- **backfill 只做新增 / 更新（upsert），不會刪除來源已不存在的資料**（F1 實測 95 筆殘留）
+- DB 重建時，來源已不存在的**整張表**在 BigQuery 也會殘留（G 重測）
+- 表或 DB 被重建時，要先清 BQ 表（`TRUNCATE TABLE` 可直接用在 Datastream 管理的表）再 backfill；清表到 backfill 完成之間 BQ 表不完整
+
+### 4.6 `FAILED_PERMANENTLY` 與 RunStream
+
+停用並重建 capture instance（處理加欄位的方式）會在約 36 秒內讓 stream `FAILED_PERMANENTLY`（`SQLSERVER_CDC_LOST_RECORDS`）。一般 resume 無效，但 **RunStream（console 的 Recover）**從最新位置重新開始，41 秒恢復，之後需 backfill。gcloud 沒有對應指令，要用 API 或 console。
+
+### 4.7 其他
+
+- SQL Server CDC 本身不需要主鍵；但 BigQuery merge 需要，無主鍵的表自動變 append-only（F4）
+- 新表的 object 不套用 stream 的 `backfill_all`（F2）
+- 加欄位後 backfill，BigQuery 會自動新增欄位（F3）
+- 比對要等 freshness（60 秒）之後；寫入結束 23 秒就比會誤判為遺失（D）
+- Cloud SQL 與客戶地端差異：Cloud SQL 非 sysadmin，CDC 開著不能直接 DROP DATABASE（需先關 CDC）；地端 sysadmin 可直接 DROP，對 Datastream 結果相同
+
+## 5. 建議方案
+
+### 5.1 Plan A：根本解法（說服客戶調整流程）
+
+| 方案 | 做法 | 適用 | 注意 |
+|---|---|---|---|
+| **A1（推薦）** | 不刪 DB / 表；新資料進暫存表後 `MERGE` 到正式表 | 資料部分變動 | ❌ 不可用 rename 換表（等同 F1）；⚠️ 不建議全刪全插（CDC 不斷但每次同步整張表，費用高） |
+| A2 | 不用 CDC，重建完整批匯入 BigQuery | 資料每次幾乎全換 | 失去即時性 |
+| A3（退讓） | 流程照舊，重建腳本最後加「重開 CDC → backfill」 | 客戶只願小改 | backfill 期間 BQ 不完整（除非 5.3 的不清表作法可行） |
+
+### 5.2 Plan B：客戶完全不調整
+
+| 方案 | 做法 | 疑慮 |
+|---|---|---|
+| **B1（主力）** | 監控程式偵測 G / F 後自動：重開 CDC → 處理 BQ 舊資料 → backfill → 逐筆比對。觸發條件是「CDC 被關掉」這個確定事實，誤判率低 | 客戶地端開 DB 層 CDC 需 **sysadmin**；BQ 需 dataEditor；需防呆與完整 log |
+| B2（權限退路） | 監控程式偵測 + 通知，維運人員一鍵修復（Cloud Run Job） | 恢復時間取決於人 |
+| B3 / B4 | 縮短偵測週期；配合客戶重建時段待命 | 輔助 |
+
+### 5.3 待實測：不清 BigQuery 表的 backfill
+
+backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更新）。完成後刪除 `source_timestamp` 早於 backfill 開始時間的列，即為來源已不存在的資料。可行的話，A3 / B1 都不會造成 BigQuery 空窗。
+
+### 5.4 決策流程（依客戶回覆）
+
+```
+客戶願意改流程？
+├─ 是 → 資料每次幾乎全換？
+│        ├─ 是 → A2（整批匯入，不用 CDC）
+│        └─ 否 → A1（MERGE）
+└─ 否 → 願意在腳本最後加一步？
+         ├─ 是 → A3
+         └─ 否 → 能給 sysadmin 等級帳號？
+                  ├─ 是 → B1（全自動修復）
+                  └─ 否 → B2（偵測 + 一鍵修復）
+所有路徑：導入監控程式
+```
+
+## 6. 監控程式
+
+### 6.1 已驗證的判定
+
+| 判定 | 條件 | 自動動作 | 實測 |
+|---|---|---|---|
+| `HEALTHY` | 正常 | 無 | ✅ |
+| `STREAM_DOWN` / `_COOLDOWN` | stream `FAILED` / `PAUSED`，來源正常 | resume（冷卻 10 分鐘） | ✅ A、D |
+| `G` | DB 不存在或 DB 層 CDC 關閉 | 無；log 列出層級 3 步驟 | ✅ G |
+| `F` | 表沒開 CDC 或 capture instance 缺欄位 | 無；log 列出層級 2 步驟 | ✅ F1、F2、F3 |
+| `DATA_GAP` | BQ 筆數少於來源（比對 pk ≤ BQ 最大 pk 的範圍） | 無；提示 backfill | ✅ G、F2 |
+| `SOURCE_DOWN` | 來源整台連不上 | 無 | 單元測試（C 未實測） |
+
+### 6.2 已知限制與改進項目
+
+| 項目 | 類型 | 優先 |
+|---|---|---|
+| F3 與 `FAILED_PERMANENTLY` 的 log 手動步驟需更新（RunStream） | 程式 | 高（避免維運人員照錯誤步驟操作） |
+| 讀 Datastream stream log 判斷真正原因；交叉檢查網路問題 | 程式 | 中 |
+| `FAILED` 改為只記錄不 resume（Datastream 會自己重試），`PAUSED` 才 resume | 程式 | 中 |
+| 抓不到 BQ 多出來的殘留資料（需「連續多輪多出」判斷，要保存狀態） | 盲點 | 中 |
+| 無主鍵 / 複合主鍵的表不做筆數比對 | 盲點 | 依客戶盤點結果 |
+| BQ 表剛建立且為空時，筆數比對會跳過 | 盲點 | 低 |
+| 狀態轉換延遲：stream 剛 `FAILED_PERMANENTLY` 的那一輪可能讀到 `RUNNING` | 盲點 | 低（下一輪正確） |
+| 「維護模式」：刻意暫停時不要自動 resume | 功能 | 正式導入時 |
+
+## 7. 從 PoC 放大到客戶規模
+
+判斷邏輯與恢復流程和規模無關，但以下項目要在客戶環境重新設計：
+
+| 項目 | 風險 | 對策 |
+|---|---|---|
+| 筆數比對 | 大表 `COUNT(*)` 拖慢正式 DB、BQ 查詢計費 | 平時用 metadata 概略筆數；逐筆比對降頻 |
+| Backfill 時間 | 大表數小時 | 調並行、離峰、`--sql-where-clause` 只補缺口 |
+| 情境 G | 全部表 backfill，耗時與費用 | 用估算數字說服客戶改流程 |
+| 無主鍵的表 | append-only | 盤點；補主鍵或建還原 view |
+| CDC 對來源的負擔 | log、change table、capture job | 評估磁碟與效能，調整 retention |
+| Datastream 限制 | 單 stream 表數、吞吐量 | 查官方文件，必要時拆 stream |
+
+## 8. 待客戶確認
+
+見 [customer-questions.md](customer-questions.md)：重建原因與頻率、資料規模、無主鍵的表、BigQuery 可接受的延遲與空窗、權限與維運人力。
+
+## 附錄 A：恢復 SOP
+
+| 情境 | 步驟 |
+|---|---|
+| A / B / C / D（連線類） | 排除原因（網路 / 密碼 / 開機）→ Datastream 自動重試或監控程式 resume → 確認 `RUNNING` → 比對 |
+| G（DB 重建） | `sql/02_enable_cdc.sql` → `sql/05_reenable_cdc.sql MODE=fix` → 若資料內容可能改變則清 BQ 表 → 確認 `RUNNING` → backfill 所有 object → 逐筆比對 |
+| F1（表重建） | `05 MODE=check` → `MODE=fix` → **`TRUNCATE` BQ 該表** → backfill 該 object → 比對 |
+| F2（新增表） | `05 MODE=fix`（開 CDC）→ 等 Datastream 發現 object（約 40 秒）→ **backfill 該 object** → 比對 |
+| F3（加欄位） | `05 MODE=rebuild` → stream `FAILED_PERMANENTLY` → **RunStream（從最新位置）** → backfill 該 object → 比對 |
+| `FAILED_PERMANENTLY` | RunStream（console Recover / API `run_stream`，`CdcStrategy`）→ backfill 受影響 object |
+
+比對：停止寫入後至少等 2 分鐘；比筆數與逐筆內容，不只看最大 ID。
+
+## 附錄 B：產出物
+
+| 路徑 | 內容 |
+|---|---|
+| `terraform/` | 全部 GCP 資源（Cloud SQL、BigQuery、Datastream、監控程式） |
+| `sql/` | 建表、開 CDC、持續寫入、情境 F / F4 / G 製造、CDC 修復 |
+| `monitor-app/` | 監控程式與單元測試（18 項） |
+| `docs/scenarios.md` | 各情境詳細時間線與待討論議題 |
+| `.claude/skills/poc-power` | 一鍵開關機 / 刪除 / 重建 |

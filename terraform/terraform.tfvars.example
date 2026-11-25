@@ -1,0 +1,17 @@
+# 複製成 terraform.tfvars 後修改。不要在這裡放密碼。
+
+project_id = "techcenter-dev"
+region     = "asia-east1"
+
+# Cloud SQL
+sql_tier          = "db-custom-1-3840"
+activation_policy = "ALWAYS" # 不測試時改 "NEVER" 關機省錢；情境 C 也用這個
+
+# 斷線模擬：情境 A 改成 false
+allow_datastream = true
+
+# 選用：額外允許直連的 IP（建議用 Cloud SQL Auth Proxy，留空即可）
+# admin_cidrs = ["203.0.113.10/32"]
+
+# 監控程式 image：build / push 之後改成 Artifact Registry 的路徑（見 README「部署監控程式」）
+# monitor_image = "asia-east1-docker.pkg.dev/techcenter-dev/cdc-poc-monitor/monitor:v1"
