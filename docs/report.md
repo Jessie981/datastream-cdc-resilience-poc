@@ -110,8 +110,8 @@ G 重測時，人工重開 CDC 後**沒有任何 resume 呼叫**，stream 約 50
 
 | 方案 | 做法 | 疑慮 |
 |---|---|---|
-| **B1（主力）** | 監控程式偵測 G / F 後自動：重開 CDC → 處理 BQ 舊資料 → backfill → 逐筆比對。觸發條件是「CDC 被關掉」這個確定事實，誤判率低 | 客戶地端開 DB 層 CDC 需 **sysadmin**；BQ 需 dataEditor；需防呆與完整 log |
-| B2（權限退路） | 監控程式偵測 + 通知，維運人員一鍵修復（Cloud Run Job） | 恢復時間取決於人 |
+| **B1（主力）** | 監控程式偵測 G / F 後自動：重開 CDC → 處理 BQ 舊資料 → backfill → 逐筆比對。觸發條件是「CDC 被關掉」這個確定事實，誤判率低 | 權限依範圍：表層級 CDC（F1 / F2，`sys.sp_cdc_enable_table`）需該 DB 的 **db_owner**；DB 層 CDC 與使用者對應（G，`sys.sp_cdc_enable_db`）需 **sysadmin**；BQ 需 dataEditor；需防呆與完整 log |
+| B2（權限退路） | 監控程式偵測 + 通知，維運人員跑一支 SQL（`02` 或 `05 MODE=fix`），backfill / 清殘留 / 比對由監控程式自動完成（Phase 7 選項 A） | 恢復時間取決於人；監控程式不需 DB 高權限 |
 | B3 / B4 | 縮短偵測週期；配合客戶重建時段待命 | 輔助 |
 
 ### 5.3 待實測：不清 BigQuery 表的 backfill
@@ -188,6 +188,27 @@ backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更�
 | `FAILED_PERMANENTLY` | RunStream（console Recover / API `run_stream`，`CdcStrategy`）→ backfill 受影響 object |
 
 比對：停止寫入後至少等 2 分鐘；比筆數與逐筆內容，不只看最大 ID。
+
+### 各步驟需要的權限與自動化可能
+
+| 步驟 | 工具 | 需要的權限 | 監控程式能否接手 |
+|---|---|---|---|
+| backfill | Datastream API `start_backfill_job` | `roles/datastream.admin`（監控 SA 已有） | ✅ 可以（Phase 7 選項 A） |
+| 清 BQ 殘留資料 | BigQuery `DELETE` / `TRUNCATE` | `cdc_poc` dataset 的 `bigquery.dataEditor` | ✅ 可以（Phase 7 選項 A） |
+| 比對 | SQL Server `COUNT` + BigQuery 查詢 | 監控帳號 `SELECT ON SCHEMA::dbo`、BQ dataViewer（已有） | ✅ 已在做（`DATA_GAP`） |
+| 開表層級 CDC（F1、F2） | `sys.sp_cdc_enable_table` | 該 DB 的 **db_owner** | ⚠️ 給 db_owner 即可 |
+| 開 DB 層 CDC、重建使用者對應（G） | `sys.sp_cdc_enable_db`（Cloud SQL：`msdb.dbo.gcloudsql_cdc_enable_db`）、`CREATE USER` | **sysadmin**（Cloud SQL：`sqlserver`）；DB 重建後監控帳號自己的使用者對應也消失，必須用伺服器層級帳號 | ⚠️ 技術上可以，客戶多半不給 |
+| 重建 capture instance + RunStream（F3） | `sys.sp_cdc_disable_table` / `enable_table`、Datastream `run_stream` | db_owner + Datastream admin | ❌ 不建議：操作本身會造成 `FAILED_PERMANENTLY` |
+
+權限與自動化範圍：
+
+| 客戶提供的 DB 權限 | G | F1、F2 | F3 |
+|---|---|---|---|
+| 不提供高權限 | 人跑 `02`，其餘自動 | 人跑 `05 MODE=fix`，其餘自動 | 人工 |
+| db_owner | 人跑 `02`，其餘自動 | 全自動 | 人工 |
+| sysadmin | 全自動 | 全自動 | 人工 |
+
+（「其餘自動」= backfill、清殘留、比對，Phase 7 選項 A 開發中。）
 
 ## 附錄 B：產出物
 

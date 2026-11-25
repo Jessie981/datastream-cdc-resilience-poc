@@ -249,3 +249,9 @@ Cloud Scheduler ──(OIDC)──▶ Cloud Run 監控服務
    - 各情境實測結果：能否自動恢復、恢復耗時、資料遺漏 / 重複、BigQuery 停擺時間
    - 情境 G 建議：比較「改更新流程」「更新流程最後自動重建 CDC + backfill」「改整批匯入」的成本、複雜度、風險，給出推薦方案
    - 落地建議：哪些可全自動、哪些必須人工、人工部分的操作手冊
+7. Phase 7（規劃中，尚未開始，2026-11-25）：**監控程式自動修復（選項 A）**
+   - ① 實測「不清 BigQuery 表的 backfill」：backfill 後刪除 `datastream_metadata.source_timestamp` 早於 backfill 開始時間的列；不成立則退回「先 TRUNCATE 再 backfill」
+   - ② 監控程式自動 backfill：`DATA_GAP`、F2 新表（開 CDC 後 Datastream 發現 object）；無狀態判斷用 object 的 backfill job 開始 / 結束時間；加 `AUTO_REPAIR` 總開關（預設關）；監控 SA 的 BigQuery 權限改為 `cdc_poc` dataset 層級 dataEditor
+   - ③ 自動重開 CDC（G、F1，需 sysadmin / `sqlserver`）**暫不做**，等客戶回覆權限與規模；人工跑 `sql/02` 或 `sql/05 MODE=fix` 即可，其餘由監控程式完成（= B2 的實作）
+   - F3 維持人工（重建 capture instance 會 `FAILED_PERMANENTLY`）
+
