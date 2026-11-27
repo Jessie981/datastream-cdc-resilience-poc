@@ -4,3 +4,4 @@ google-cloud-datastream==1.*
 google-cloud-bigquery==3.*
 google-cloud-secret-manager==2.*
 cloud-sql-python-connector[pytds]==1.*
+google-cloud-run==0.*

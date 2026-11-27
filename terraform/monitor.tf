@@ -164,6 +164,18 @@ resource "google_cloud_run_v2_service" "monitor" {
         name  = "DRY_RUN"
         value = tostring(var.monitor_dry_run)
       }
+      env {
+        name  = "AUTO_RESYNC"
+        value = tostring(var.monitor_auto_resync)
+      }
+      env {
+        name  = "RESYNC_JOB_NAME"
+        value = google_cloud_run_v2_job.resync.id
+      }
+      env {
+        name  = "RESYNC_COOLDOWN_MIN"
+        value = tostring(var.monitor_resync_cooldown_min)
+      }
     }
   }
 

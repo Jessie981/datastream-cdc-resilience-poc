@@ -239,6 +239,11 @@ ops/cdc_resync.sh             # 執行（清空前會詢問確認）
 | `Datastream 還沒發現的表` | 剛開 CDC 的新表 | 等約 1 分鐘再跑一次 |
 | 最後有表 `❌ 不一致` | 來源還在持續寫入，或同步有問題 | 等 1–2 分鐘再比對；仍不一致看 Datastream object 錯誤 |
 
+同樣的邏輯也做成 **Cloud Run Job `cdc-poc-resync`**（`monitor-app/app/resync.py`，與監控程式共用 image），可以：
+
+- 手動觸發：`gcloud run jobs execute cdc-poc-resync --region=asia-east1 --project=techcenter-dev`
+- 由監控程式自動觸發：tfvars 設 `monitor_auto_resync = true`（見「監控程式」的 `AUTO_RESYNC`）
+
 > 狀態：2026-11-25 搭配情境 G 實測成功（約 3 分鐘比對一致）。stream 若為 `FAILED_PERMANENTLY`（DB 重建可能造成），腳本會自動用 RunStream 從最新位置恢復後再全部重新同步。
 
 ## 監控程式（monitor-app）
@@ -260,7 +265,10 @@ Cloud Run 上的 Python 3.12 服務，由 Cloud Scheduler 定時呼叫 `POST /ch
 | `STREAM_DOWN` | stream FAILED / PAUSED，來源正常（情境 A、B、D） | resume |
 | `STREAM_DOWN_COOLDOWN` | 同上，但上次變更未滿冷卻時間 | 無（避免 resume 風暴） |
 | `RETENTION_EXCEEDED` | 停機時間超過 CDC retention（情境 E） | resume + 全部 backfill |
-| `DATA_GAP` | stream RUNNING 但 BigQuery 筆數少於來源 | 無；log 提示 backfill（可用 `--sql-where-clause` 只補缺口） |
+| `DATA_GAP` | stream RUNNING 但 BigQuery 筆數少於來源 | `AUTO_RESYNC` 開啟：**觸發整個重來 Job**；關閉：log 提示人工處理 |
+| `STREAM_LOST_RECORDS` | stream `FAILED_PERMANENTLY`（CDC 變更紀錄遺失，常見於 DB 重建後） | 同上 |
+| `RESYNC_IN_PROGRESS` | 整個重來 Job 執行中 | 無（BigQuery 正在重灌，不判斷缺口） |
+| `*_AFTER_RESYNC` | 30 分鐘內才整個重來過，資料仍不對 | 無；需人工檢查 |
 
 在 Cloud Logging 查詢：`jsonPayload.component="cdc-monitor"`，只看判定結果加上 `jsonPayload.scenario:*`。
 
@@ -282,6 +290,9 @@ Cloud Run 上的 Python 3.12 服務，由 Cloud Scheduler 定時呼叫 `POST /ch
 | `CDC_RETENTION_MIN` | `4320` | SQL Server CDC cleanup 預設 3 天 |
 | `RESUME_COOLDOWN_MIN` | `10` | stream 上次變更後幾分鐘內不再 resume |
 | `DRY_RUN` | `false` | `true` 時只判斷不執行 resume / backfill |
+| `AUTO_RESYNC` | `false` | `true` 時，來源 CDC 已正常但資料不對（`DATA_GAP`、CDC 變更紀錄遺失、DB 重建後剛恢復）就自動觸發「整個重來」Job（tfvars：`monitor_auto_resync`） |
+| `RESYNC_JOB_NAME` | （Terraform 帶入） | 整個重來 Job 的完整名稱 |
+| `RESYNC_COOLDOWN_MIN` | `30` | 上次整個重來後幾分鐘內不再自動觸發 |
 
 ### 部署監控程式
 

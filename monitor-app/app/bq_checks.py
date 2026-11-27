@@ -35,3 +35,21 @@ class BigQueryChecks:
         except NotFound:
             return None
         return int(row["cnt"]), (None if row["max_pk"] is None else int(row["max_pk"]))
+
+    def list_tables(self, prefix: str) -> list[str]:
+        """dataset 中名稱以 prefix 開頭的表（Datastream 建立的 <schema>_<table>）。"""
+        return sorted(t.table_id for t in self.client.list_tables(f"{self.cfg.project_id}.{self.cfg.bq_dataset}")
+                      if t.table_id.startswith(prefix))
+
+    def truncate(self, table_id: str) -> None:
+        self.client.query(f"TRUNCATE TABLE `{self.cfg.project_id}.{self.cfg.bq_dataset}.{table_id}`").result()
+
+    def has_primary_key(self, table_id: str) -> bool:
+        t = self.client.get_table(f"{self.cfg.project_id}.{self.cfg.bq_dataset}.{table_id}")
+        return bool(t.table_constraints and t.table_constraints.primary_key)
+
+    def count(self, table_id: str) -> int:
+        rows = list(self.client.query(
+            f"SELECT COUNT(*) AS c FROM `{self.cfg.project_id}.{self.cfg.bq_dataset}.{table_id}`").result())
+        return int(rows[0]["c"])
+

@@ -54,3 +54,9 @@ output "monitor_image_repo" {
   description = "build / push monitor-app image 的路徑前綴"
   value       = "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.monitor.repository_id}"
 }
+
+output "resync_job_name" {
+  description = "整個重來 Cloud Run Job 名稱（手動觸發：gcloud run jobs execute <name> --region <region>）"
+  value       = google_cloud_run_v2_job.resync.name
+}
+

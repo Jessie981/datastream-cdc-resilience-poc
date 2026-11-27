@@ -18,9 +18,12 @@ from dataclasses import dataclass, field
 
 # Datastream 情境 G 實測的錯誤代碼
 REASON_MISSING_DATABASE = "SQLSERVER_MISSING_DATABASE"
+# DB 重建後 CDC 變更紀錄遺失（Phase 7 實測：G 之後可能 FAILED_PERMANENTLY）
+REASON_LOST_RECORDS = "SQLSERVER_CDC_LOST_RECORDS"
 
 ACTION_RESUME = "RESUME_STREAM"
 ACTION_BACKFILL_ALL = "BACKFILL_ALL_OBJECTS"
+ACTION_RESYNC = "TRIGGER_RESYNC_JOB"   # 觸發 Cloud Run Job「整個重來」
 
 # 不需要動作、等它自己轉換的狀態
 TRANSITIONAL_STATES = {"STARTING", "DRAINING", "MAINTENANCE"}
@@ -56,6 +59,9 @@ class Observation:
     # BigQuery
     heartbeat_lag_min: float | None = None
     table_gaps: list[TableGap] = field(default_factory=list)
+    # 「整個重來」Job
+    resync_running: bool = False
+    minutes_since_last_resync: float | None = None
 
 
 @dataclass
@@ -94,8 +100,36 @@ def _manual_tier2(tables: list[str], columns: dict[str, list[str]]) -> list[str]
     return steps
 
 
+RESYNC_MANUAL = [
+    "整個重來（清空 BigQuery 的 dbo_* 表 → 全部 backfill → 比對）：",
+    "  - 本機：ops/cdc_resync.sh",
+    "  - 或手動觸發 Cloud Run Job（cdc-poc-resync）",
+]
+
+
+def _resync_or_manual(obs: Observation, scenario: str, summary: str, manual: list[str],
+                      auto_resync: bool, resync_cooldown_min: float,
+                      fallback_actions: list[str] | None = None) -> Decision:
+    """來源 CDC 已正常、但資料不對 → 自動整個重來（開關開啟時），否則給人工步驟。"""
+    if not auto_resync:
+        return Decision(scenario=scenario, severity="ERROR", summary=summary,
+                        actions=list(fallback_actions or []), manual_steps=[*manual, *RESYNC_MANUAL])
+    m = obs.minutes_since_last_resync
+    if m is not None and m < resync_cooldown_min:
+        return Decision(
+            scenario=f"{scenario}_AFTER_RESYNC",
+            severity="ERROR",
+            summary=(f"{summary}；但 {m:.0f} 分鐘前才整個重來過（冷卻 {resync_cooldown_min:g} 分鐘），"
+                     "不再自動觸發，需人工檢查"),
+            manual_steps=manual,
+        )
+    return Decision(scenario=scenario, severity="WARNING", summary=f"{summary} → 自動整個重來",
+                    actions=[ACTION_RESYNC], manual_steps=manual)
+
+
 def decide(obs: Observation, cfg_heartbeat_threshold_min: float, cfg_cdc_retention_min: float,
-           cfg_resume_cooldown_min: float) -> Decision:
+           cfg_resume_cooldown_min: float, *, auto_resync: bool = False,
+           resync_cooldown_min: float = 30.0) -> Decision:
     # 1. 來源整台連不上（例如情境 C 停機）→ 不 resume
     if not obs.instance_reachable:
         return Decision(
@@ -103,6 +137,11 @@ def decide(obs: Observation, cfg_heartbeat_threshold_min: float, cfg_cdc_retenti
             severity="ERROR",
             summary="來源 SQL Server 連不上，不 resume stream（等來源恢復）",
         )
+
+    # 1b. 整個重來 Job 執行中：BigQuery 正在清空 / 重灌，任何筆數判斷都不準 → 等它完成
+    if obs.resync_running:
+        return Decision(scenario="RESYNC_IN_PROGRESS", severity="INFO",
+                        summary="整個重來 Job 執行中，本輪不判斷資料缺口")
 
     # 2. 情境 G：依「來源 DB 實際狀態」判定（DB 不存在 / DB 層 CDC 消失）
     #    注意：stream 上的 SQLSERVER_MISSING_DATABASE 會一直留著直到 resume，
@@ -144,6 +183,14 @@ def decide(obs: Observation, cfg_heartbeat_threshold_min: float, cfg_cdc_retenti
 
     # 5. 無法自動恢復的狀態
     if state == "FAILED_PERMANENTLY":
+        if REASON_LOST_RECORDS in obs.stream_error_reasons:
+            # 來源 CDC 已正常（前面的 G / F 檢查都通過），只是變更紀錄遺失 → 整個重來可以修好
+            return _resync_or_manual(
+                obs, "STREAM_LOST_RECORDS",
+                "stream FAILED_PERMANENTLY（CDC 變更紀錄遺失，常見於 DB 重建後）",
+                ["RunStream（console Recover，從最新位置）後必須全部 backfill"],
+                auto_resync, resync_cooldown_min,
+            )
         return Decision(
             scenario="STREAM_FAILED_PERMANENTLY",
             severity="ERROR",
@@ -188,14 +235,14 @@ def decide(obs: Observation, cfg_heartbeat_threshold_min: float, cfg_cdc_retenti
             )
 
         if REASON_MISSING_DATABASE in obs.stream_error_reasons:
-            # 來源已恢復（CDC 已重開、可存取），stream 還留著 G 的錯誤 → 可以 resume，
-            # 但 DB 重建後到 CDC 重開前的資料不會進 BQ，一定要 backfill（G 實測）
-            return Decision(
-                scenario="G_SOURCE_RECOVERED",
-                severity="WARNING",
-                summary="來源 DB 已恢復（CDC 已重開），stream 仍為 G 的錯誤 → resume；之後必須 backfill",
-                actions=[ACTION_RESUME],
-                manual_steps=MANUAL_TIER3[3:],
+            # 來源已恢復（CDC 已重開、可存取），stream 還留著 G 的錯誤。
+            # DB 重建後到 CDC 重開前的資料不會進 BQ，一定要 backfill（G 實測）
+            # → 自動整個重來（Job 會自己處理 stream 狀態）；開關關閉時 resume + 人工步驟
+            return _resync_or_manual(
+                obs, "G_SOURCE_RECOVERED",
+                "來源 DB 已恢復（CDC 已重開），stream 仍為 G 的錯誤，重建期間的資料需要重新同步",
+                MANUAL_TIER3[3:],
+                auto_resync, resync_cooldown_min, fallback_actions=[ACTION_RESUME],
             )
 
         return Decision(
@@ -209,17 +256,17 @@ def decide(obs: Observation, cfg_heartbeat_threshold_min: float, cfg_cdc_retenti
     if state == "RUNNING":
         gaps = [g for g in obs.table_gaps if g.missing > 0]
         if gaps:
-            return Decision(
-                scenario="DATA_GAP",
-                severity="ERROR",
-                summary="stream RUNNING 但 BigQuery 筆數少於來源（靜默遺失，G 實測過）",
-                manual_steps=[
+            return _resync_or_manual(
+                obs, "DATA_GAP",
+                "stream RUNNING 但 BigQuery 筆數少於來源（靜默遺失，G 實測過）",
+                [
                     *(
                         f"{g.table}: 來源 {g.source_count} 筆 / BQ {g.bq_count} 筆（{g.pk_column} <= {g.bq_max_pk}），缺 {g.missing} 筆"
                         for g in gaps
                     ),
                     "對缺資料的 object 執行 backfill；可用 --sql-where-clause 只補缺口範圍",
                 ],
+                auto_resync, resync_cooldown_min,
             )
 
         if obs.object_errors:

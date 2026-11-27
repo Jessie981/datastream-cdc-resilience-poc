@@ -141,3 +141,17 @@ variable "monitor_dry_run" {
   type        = bool
   default     = false
 }
+
+# ---------- Phase 7：整個重來 ----------
+variable "monitor_auto_resync" {
+  description = "true 時，監控程式在「來源 CDC 已正常、但資料不對」時自動觸發整個重來 Job（清空 BigQuery 並全部 backfill）"
+  type        = bool
+  default     = false
+}
+
+variable "monitor_resync_cooldown_min" {
+  description = "上次整個重來後幾分鐘內不再自動觸發（避免反覆清空 BigQuery）"
+  type        = number
+  default     = 30
+}
+

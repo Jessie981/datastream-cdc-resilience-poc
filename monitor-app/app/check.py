@@ -10,7 +10,8 @@ from google.cloud import secretmanager
 from .bq_checks import BigQueryChecks
 from .config import Config
 from .datastream_ops import DatastreamOps
-from .decide import ACTION_BACKFILL_ALL, ACTION_RESUME, Observation, TableGap, decide
+from .decide import ACTION_BACKFILL_ALL, ACTION_RESUME, ACTION_RESYNC, Observation, TableGap, decide
+from .job_ops import ResyncJobOps
 from .logging_utils import log
 from .source_db import SourceDB
 
@@ -57,6 +58,15 @@ def run_check(cfg: Config) -> dict[str, Any]:
     finally:
         src.close()
 
+    # ---------- 3b. 整個重來 Job 的狀態（有設定 Job 才查） ----------
+    resync_running, minutes_since_resync = False, None
+    job_ops = ResyncJobOps(cfg) if cfg.resync_job_name else None
+    if job_ops:
+        try:
+            resync_running, minutes_since_resync = job_ops.status()
+        except Exception as e:  # noqa: BLE001 - 查不到就當沒在跑，但記下來
+            log("resync job status failed", severity="WARNING", error=f"{type(e).__name__}: {e}")
+
     obs = Observation(
         stream_state=stream["state"],
         stream_error_reasons=[e["reason"] for e in stream["errors"]],
@@ -70,10 +80,14 @@ def run_check(cfg: Config) -> dict[str, Any]:
         capture_missing_columns=source["capture_missing_columns"],
         heartbeat_lag_min=heartbeat_lag,
         table_gaps=gaps,
+        resync_running=resync_running,
+        minutes_since_last_resync=minutes_since_resync,
     )
 
     # ---------- 4. 判斷 ----------
-    decision = decide(obs, cfg.heartbeat_threshold_min, cfg.cdc_retention_min, cfg.resume_cooldown_min)
+    decision = decide(obs, cfg.heartbeat_threshold_min, cfg.cdc_retention_min, cfg.resume_cooldown_min,
+                      auto_resync=cfg.auto_resync and job_ops is not None,
+                      resync_cooldown_min=cfg.resync_cooldown_min)
 
     # ---------- 5. 執行自動動作 ----------
     executed: list[dict[str, Any]] = []
@@ -84,6 +98,8 @@ def run_check(cfg: Config) -> dict[str, Any]:
         try:
             if action == ACTION_RESUME:
                 executed.append({"action": action, "operation": ds.resume()})
+            elif action == ACTION_RESYNC:
+                executed.append({"action": action, "execution": job_ops.trigger()})
             elif action == ACTION_BACKFILL_ALL:
                 for o in stream["objects"]:
                     executed.append({"action": action, "object": o["display_name"],

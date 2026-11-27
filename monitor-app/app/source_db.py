@@ -125,3 +125,10 @@ class SourceDB:
         with self._connect(self.cfg.db_name) as conn, conn.cursor() as cur:
             cur.execute(sql, (max_pk,))
             return int(cur.fetchone()[0])
+
+    def count_all(self, table: str) -> int:
+        sql = f"SELECT COUNT_BIG(*) FROM {_q(self.cfg.source_schema)}.{_q(table)}"
+        with self._connect(self.cfg.db_name) as conn, conn.cursor() as cur:
+            cur.execute(sql)
+            return int(cur.fetchone()[0])
+

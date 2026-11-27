@@ -33,6 +33,12 @@ class Config:
     cdc_retention_min: float
     resume_cooldown_min: float
     dry_run: bool
+    # Phase 7：CDC 接回來時自動整個重來
+    auto_resync: bool
+    resync_job_name: str          # 例如 projects/p/locations/r/jobs/cdc-poc-resync；空字串 = 未設定
+    resync_cooldown_min: float    # 上次整個重來後幾分鐘內不再觸發，避免反覆清空
+    freshness_wait_sec: int       # 整個重來：backfill 完成後等 BigQuery freshness 再比對
+    backfill_timeout_sec: int     # 整個重來：等 backfill 完成的上限
 
     @property
     def stream_name(self) -> str:
@@ -63,4 +69,9 @@ def load_config() -> Config:
         cdc_retention_min=float(_env("CDC_RETENTION_MIN", "4320")),
         resume_cooldown_min=float(_env("RESUME_COOLDOWN_MIN", "10")),
         dry_run=_env_bool("DRY_RUN", False),
+        auto_resync=_env_bool("AUTO_RESYNC", False),
+        resync_job_name=os.environ.get("RESYNC_JOB_NAME", ""),
+        resync_cooldown_min=float(_env("RESYNC_COOLDOWN_MIN", "30")),
+        freshness_wait_sec=int(_env("FRESHNESS_WAIT_SEC", "90")),
+        backfill_timeout_sec=int(_env("BACKFILL_TIMEOUT_SEC", "1800")),
     )

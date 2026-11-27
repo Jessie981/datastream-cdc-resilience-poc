@@ -255,8 +255,13 @@ Cloud Scheduler ──(OIDC)──▶ Cloud Run 監控服務
    - 目標流程：監控程式偵測 G → 等來源 CDC 重開（客戶重建腳本或人工跑 `sql/02`；GCP 端無 sysadmin 無法代做）→ **監控程式自動觸發整個重來**（清空 `cdc_poc` 的 `dbo_*` 表 → 全部 backfill → 比對筆數）
    - 步驟：
      1. 實測 `ops/cdc_resync.sh`（搭配情境 G）
-     2. 改寫成 Cloud Run Job（同樣邏輯：檢查 CDC → TRUNCATE → backfill → 等待 → 比對；不需要互動確認）
-     3. 監控程式在「DB 重建後 CDC 已接回」時觸發該 Job（加 `AUTO_RESYNC` 總開關，預設關；避免重複觸發：Job 執行中或最近 N 分鐘內已執行過就不觸發）
+     2. ✅（2026-11-27 程式完成）改寫成 Cloud Run Job：`monitor-app/app/resync.py`（`python -m app.resync`），與監控程式共用 image；`terraform/resync.tf`（獨立 SA `cdc-poc-resync`，只有它有 `cdc_poc` dataEditor；Job timeout 3600s、max_retries 0）
+     3. ✅（2026-11-27 程式完成）監控程式觸發 Job：觸發條件 = 來源 DB / 表 CDC 都正常（G、F 檢查通過）且出現 `DATA_GAP`、`FAILED_PERMANENTLY` + `SQLSERVER_CDC_LOST_RECORDS`、或 `G_SOURCE_RECOVERED`。防呆：`AUTO_RESYNC`（tfvars `monitor_auto_resync`，預設 false）、Job 執行中 → `RESYNC_IN_PROGRESS` 不判斷、上次觸發 30 分鐘內 → `*_AFTER_RESYNC` 不再觸發（`monitor_resync_cooldown_min`）。監控 SA 只有該 Job 的 `run.invoker` + `run.viewer`，本身仍不能寫 BigQuery。`app/job_ops.py`；單元測試 `tests/test_decide_resync.py`（共 31 個測試通過）
+     - ✅（2026-11-27）build image v2、apply（9 add / 1 change）；端到端實測進行中
+     - **盲點（端到端實測發現，已記入 `docs/scenarios.md` 待討論議題 5）**：遺失的是最新資料時，筆數比對（pk ≤ BQ 最大 pk）抓不到；有持續寫入時延遲 1–2 輪，**沒有新寫入時永遠抓不到**。改進方向：記住「剛發生過 G」→ CDC 恢復就直接觸發整個重來（對應主管想法）／比對總筆數持續不一致／寫標記資料
+     - **端到端實測（2026-11-27 16:00–16:46）**：監控程式判定 `G` 正確且未亂動；人工 `02` 後 8 輪都 `HEALTHY`，**未觸發整個重來**，BQ 實際少 8 筆（DB 重建後 5 筆 + CDC 重開後 3 筆：Datastream 自動恢復時從恢復當下位置讀，跳過中間變更）。→ **「記住剛發生過 G，CDC 恢復就直接整個重來」升級為必做**（需在 Cloud Run 外存狀態）
+     - ✅ 手動觸發雲端 Job 驗證（2026-11-27 17:34）：約 2.5 分鐘、orders 886 / 886 逐筆一致，Job 在雲端正常運作
+     - **下次**：實作「記住剛發生過 G」（狀態存外部，例如 BigQuery 小表）→ CDC 恢復直接觸發；再跑端到端實測；更新報告
      4. 端到端實測：DB 重建 → 人跑一支 SQL → 其餘全自動
      5. 更新報告（正式版本 `docs/report-summary.md` + 線上版 + `docs/report.md`）：把「偵測 → 自動整個重來」寫成 Plan B 核心流程，補上工具說明
    - 權限：監控 / Job 的 SA 需 `cdc_poc` dataset 層級 `bigquery.dataEditor`（TRUNCATE）、既有 Datastream Admin；DB 只需 monitor 唯讀帳號
