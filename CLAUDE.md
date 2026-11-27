@@ -261,7 +261,13 @@ Cloud Scheduler ──(OIDC)──▶ Cloud Run 監控服務
      - **盲點（端到端實測發現，已記入 `docs/scenarios.md` 待討論議題 5）**：遺失的是最新資料時，筆數比對（pk ≤ BQ 最大 pk）抓不到；有持續寫入時延遲 1–2 輪，**沒有新寫入時永遠抓不到**。改進方向：記住「剛發生過 G」→ CDC 恢復就直接觸發整個重來（對應主管想法）／比對總筆數持續不一致／寫標記資料
      - **端到端實測（2026-11-27 16:00–16:46）**：監控程式判定 `G` 正確且未亂動；人工 `02` 後 8 輪都 `HEALTHY`，**未觸發整個重來**，BQ 實際少 8 筆（DB 重建後 5 筆 + CDC 重開後 3 筆：Datastream 自動恢復時從恢復當下位置讀，跳過中間變更）。→ **「記住剛發生過 G，CDC 恢復就直接整個重來」升級為必做**（需在 Cloud Run 外存狀態）
      - ✅ 手動觸發雲端 Job 驗證（2026-11-27 17:34）：約 2.5 分鐘、orders 886 / 886 逐筆一致，Job 在雲端正常運作
-     - **下次**：實作「記住剛發生過 G」（狀態存外部，例如 BigQuery 小表）→ CDC 恢復直接觸發；再跑端到端實測；更新報告
+     - **下次（補盲點，2026-11-27 討論定案）**：不另存狀態，改成「**偵測到 G 就立刻啟動整個重來 Job，由 Job 等 CDC 恢復**」——Job 正在執行本身就是記憶
+       - `app/resync.py`：步驟 1 改為等待模式：來源 DB / 表 CDC 未恢復時每 30 秒檢查一次，最多 `WAIT_FOR_CDC_MIN`（預設 120 分鐘），恢復後才繼續清空 → backfill → 比對；逾時則結束並寫 ERROR log（**等待期間絕不動 BigQuery**）
+       - `app/decide.py`：`G`（DB 層 CDC 關閉 / DB 不存在）且 `AUTO_RESYNC` 開啟、Job 未執行、不在冷卻 → `ACTION_RESYNC`；Job 執行中且仍是 G → 新判定 `G_WAITING_FOR_CDC`（severity ERROR，manual steps 照列「請跑 sql/02」，維運人員仍看得到）；`F` 維持人工
+       - `terraform/resync.tf`：Job timeout 調大（例如 10800s）、加 env `WAIT_FOR_CDC_MIN`
+       - 單元測試：G 觸發 / 等待中不重複觸發 / 冷卻 / 開關關閉維持原行為
+       - 預估：寫程式 + 單元測試約 1 小時（不用開機）；build v3 + apply 約 30 分鐘；端到端實測約 1 小時（要開機）
+       - 之後：更新報告（正式版本 + 線上版 + 技術版），把「偵測 → 自動整個重來」寫成 Plan B 核心流程
      4. 端到端實測：DB 重建 → 人跑一支 SQL → 其餘全自動
      5. 更新報告（正式版本 `docs/report-summary.md` + 線上版 + `docs/report.md`）：把「偵測 → 自動整個重來」寫成 Plan B 核心流程，補上工具說明
    - 權限：監控 / Job 的 SA 需 `cdc_poc` dataset 層級 `bigquery.dataEditor`（TRUNCATE）、既有 Datastream Admin；DB 只需 monitor 唯讀帳號
