@@ -263,7 +263,10 @@ Cloud Scheduler ──(OIDC)──▶ Cloud Run 監控服務
      - ✅ 手動觸發雲端 Job 驗證（2026-11-27 17:34）：約 2.5 分鐘、orders 886 / 886 逐筆一致，Job 在雲端正常運作
      - **下次（補盲點，2026-11-27 討論定案）**：不另存狀態，改成「**偵測到 G 就立刻啟動整個重來 Job，由 Job 等 CDC 恢復**」——Job 正在執行本身就是記憶
        - `app/resync.py`：步驟 1 改為等待模式：來源 DB / 表 CDC 未恢復時每 30 秒檢查一次，最多 `WAIT_FOR_CDC_MIN`（預設 120 分鐘），恢復後才繼續清空 → backfill → 比對；逾時則結束並寫 ERROR log（**等待期間絕不動 BigQuery**）
-       - `app/decide.py`：`G`（DB 層 CDC 關閉 / DB 不存在）且 `AUTO_RESYNC` 開啟、Job 未執行、不在冷卻 → `ACTION_RESYNC`；Job 執行中且仍是 G → 新判定 `G_WAITING_FOR_CDC`（severity ERROR，manual steps 照列「請跑 sql/02」，維運人員仍看得到）；`F` 維持人工
+       - **觸發條件改良（使用者追問「穩嗎」後發現的問題）**：監控每 5 分鐘一輪，若客戶重建腳本馬上重開 CDC，「G 狀態」可能只維持幾秒，監控看不到 G → 不會觸發。改用**來源 DB 的建立時間** `sys.databases.create_date`：**DB 建立時間 > 最近一次整個重來 Job 的開始時間** → DB 在上次修好後又被重建 → 觸發。不受時間差影響、不用另存狀態（上次重來時間從 Job execution 紀錄查）
+       - 部署後要**先手動觸發一次 Job 當基準**，否則沒有 execution 紀錄時會多跑一次整個重來
+       - `app/source_db.py`：observe 時一併讀 `create_date`（monitor 帳號可從 master 的 `sys.databases` 讀到）
+       - `app/decide.py`：觸發條件 =「DB 建立時間 > 上次整個重來開始時間」**或** `G`（DB 層 CDC 關閉 / DB 不存在），且 `AUTO_RESYNC` 開啟、Job 未執行、不在冷卻 → `ACTION_RESYNC`；Job 執行中且仍是 G → 新判定 `G_WAITING_FOR_CDC`（severity ERROR，manual steps 照列「請跑 sql/02」，維運人員仍看得到）；`F` 維持人工；原本的 `DATA_GAP` / `STREAM_LOST_RECORDS` 觸發保留作為補充
        - `terraform/resync.tf`：Job timeout 調大（例如 10800s）、加 env `WAIT_FOR_CDC_MIN`
        - 單元測試：G 觸發 / 等待中不重複觸發 / 冷卻 / 開關關閉維持原行為
        - 預估：寫程式 + 單元測試約 1 小時（不用開機）；build v3 + apply 約 30 分鐘；端到端實測約 1 小時（要開機）
