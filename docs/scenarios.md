@@ -226,7 +226,19 @@ Datastream 的 backfill **需要來源開 CDC**（F2 實測：沒開 CDC 的表 
 | **Datastream 即時同步 + 每天整批拉一次對帳** | 平常即時；CDC 出問題時最多晚一天被整批拉取補正 |
 | 只用整批拉（A2 的廠商版） | 最簡單最穩，但沒有即時性 |
 
-關鍵在客戶能接受多少延遲（`customer-questions.md` 第 9 題）。**待加入報告方案選項**（與議題 6 一起）。
+關鍵在客戶能接受多少延遲（`customer-questions.md` 第 9 題）。✅ 已加入報告方案選項（B3，2026-11-30 定稿）。
+
+### 8. 改名（DB / 表 / 欄位）偵測得到嗎？（主管提問，2026-11-30 記錄，**未實測**）
+
+以下為依 SQL Server CDC 行為與目前監控程式邏輯的**推論**，需實測確認（可列為情境 H）：
+
+| 改名對象 | SQL Server CDC | Datastream（推論） | 監控程式（依現有程式碼） | 預期結論 |
+|---|---|---|---|---|
+| **DB 改名**（`ALTER DATABASE ... MODIFY NAME`） | DB 層 CDC 設定跟著 DB 走，但 capture / cleanup Agent job 的步驟記的是**舊 DB 名**，可能失敗、不再擷取變更 | connection profile / stream 設定的是舊 DB 名 → 連不到 → `FAILED`（預期 `SQLSERVER_MISSING_DATABASE`，與 G 相同） | 用設定的 DB 名查 `sys.databases` 找不到 → `db_exists = False` → **判定 G**；`AUTO_RESYNC` 時會啟動 Job，Job 等不到 CDC 恢復（「database does not exist」），120 分鐘後放棄，**不動 BigQuery**（安全） | **偵測得到**，但會被當成 G；恢復方式不同：改回原名，或更新 Datastream connection profile 的 DB 名 + 監控程式 `DB_NAME` 設定，並確認 CDC job 正常、backfill |
+| **表改名**（`sp_rename`） | CDC 綁 object_id，改名後仍 `is_tracked_by_cdc = 1`，capture instance 名稱還是舊的 | 行為不確定：可能把新表名當新 object、舊 object 消失；新名稱的資料不一定能從舊 capture instance 讀到 | 逐表 CDC 檢查會**通過**（表仍有 CDC）；BigQuery 沒有 `dbo_<新名>` 的表，筆數比對可能跳過 → **可能是盲點** | **最需要實測**；預期處理方式同 F1（對新表名重建 capture instance → backfill；BQ 舊表名的表要手動清掉） |
+| **欄位改名**（`sp_rename ... 'COLUMN'`） | capture instance 記的是舊欄位名 | 預期同 F3：不報錯，新欄位名不會進 BigQuery | 欄位檢查（`cdc.captured_columns` vs `sys.columns`）會發現新欄位名不在 capture instance → **判定 F** | **偵測得到**，處理方式同 F3（重建 capture instance → RunStream → backfill） |
+
+實測估計：開機 + 三種改名各測一次約 1–1.5 小時。若表改名確認是盲點，監控程式可加檢查：「Datastream 的 stream object 清單」與「來源實際表清單」不一致就告警。
 
 ### 4. 從 PoC 規模放大到客戶規模
 
