@@ -1,6 +1,6 @@
 # Datastream CDC 斷線偵測與自動恢復 PoC：分析報告（技術版）
 
-> 版本：2026-11-25 草稿。客戶回覆 [customer-questions.md](customer-questions.md) 後，更新「建議方案」的定案部分。
+> 版本：2026-11-25 草稿、2026-11-30 更新（Phase 7：自動整個重來、端到端實測發現的盲點）。客戶回覆 [customer-questions.md](customer-questions.md) 後，更新「建議方案」的定案部分。
 > 詳細測試紀錄與時間線：[scenarios.md](scenarios.md)。給 PM / 客戶的精簡版另以分享文件提供。
 
 ## 1. 摘要
@@ -17,6 +17,8 @@
 4. **Datastream 在 `FAILED` 狀態下會每 5 秒自動重試**，原因排除後約 1 分鐘內自己恢復；但「自己恢復」不代表資料完整（見結論 1）。
 5. **Datastream 的錯誤代碼常常誤導**（例如網路被擋卻回報 `WRONG_HOSTNAME`），Datastream 自己的 log 與錯誤詳情才準確。
 6. **重建 CDC capture instance 會讓 stream 永久失敗**（`FAILED_PERMANENTLY`），要用 RunStream（Recover）才能恢復。
+7. **DB 重建後遺失的範圍無法預測，筆數比對也可能漏掉**（Phase 7 端到端實測）：遺失 8 筆，含 CDC 重開後立刻寫入的 3 筆（Datastream 自動恢復時從恢復當下位置讀）；遺失的是最新資料，`pk ≤ BQ 最大 pk` 的比對 40 分鐘都沒發現。**DB 一被重建就應整個重來，不能等缺口出現**。DB 重建也可能造成 `FAILED_PERMANENTLY`（`SQLSERVER_CDC_LOST_RECORDS`）。
+8. **整個重來已自動化**（Phase 7）：Cloud Run Job `cdc-poc-resync`（清空 → 全部 backfill → 比對，雲端實測約 2.5 分鐘逐筆一致）；監控程式偵測到 DB 重建（G，或 DB 建立時間晚於上次成功整個重來）即觸發，Job 等來源 CDC 恢復後才動 BigQuery。完整流程最終驗證待做。
 
 **建議**：根本解法優先（A1：不刪 DB / 表，改用 `MERGE` 更新）；客戶不願調整時，採監控程式自動修復（B1）或偵測 + 一鍵修復（B2）。**不論哪個方案，監控程式都必須導入。**
 
@@ -140,7 +142,35 @@ backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更�
 
 `TRUNCATE` 到 backfill 完成之間 BigQuery 為空或不完整。若 5.3「不清表的 backfill」可行，步驟 2 改為 backfill 完成後刪除 `source_timestamp` 早於 backfill 開始時間的列，下游在修復期間不中斷。
 
-### 5.5 決策流程（依客戶回覆）
+### 5.5 Plan B 核心流程：自動整個重來（Phase 7）
+
+對應主管「CDC 接回來就整個重來」。
+
+```
+監控程式（Cloud Run，每 5 分鐘）
+  ├─ 偵測到 DB 重建：
+  │    G（DB 層 CDC 關閉 / DB 不存在 / 使用者對應消失）
+  │    或 DB 建立時間（sys.databases.create_date）晚於上次「成功」整個重來
+  └─▶ 觸發 Cloud Run Job cdc-poc-resync
+         1. 等來源 CDC 恢復（每 30 秒檢查，最多 WAIT_FOR_CDC_MIN=120 分鐘；等待期間不動 BigQuery）
+         2. Stream 狀態處理：PAUSED → resume；FAILED → 等自動恢復；FAILED_PERMANENTLY → RunStream（最新位置）
+         3. TRUNCATE dataset 內所有 dbo_* 表（不刪 dataset）
+         4. 所有 object backfill，逐一 get 等待完成
+         5. 等 freshness 後逐表比對筆數 → 結構化 log
+```
+
+| 設計 | 說明 |
+|---|---|
+| 為什麼看 DB 建立時間 | 若客戶重建腳本馬上重開 CDC，「G 狀態」可能只有幾秒，每 5 分鐘一輪的監控看不到；DB 建立時間會留下紀錄。以「DB 建立到現在幾分鐘」vs「上次成功整個重來到現在幾分鐘」比較，在 SQL Server 端計算，與時區無關 |
+| 為什麼由 Job 等待 | Cloud Run 無狀態；「Job 執行中」本身就是「剛發生過 DB 重建」的記憶，不需另存狀態 |
+| 防重複 | Job 執行中 → 監控判定 `G_WAITING_FOR_CDC`（CDC 未恢復）或 `RESYNC_IN_PROGRESS`，不重複觸發；整個重來成功後「上次成功」晚於 DB 建立時間 → 不再觸發 |
+| 冷卻 | 只套用在推測型觸發（`DATA_GAP`、`STREAM_LOST_RECORDS`、`G_SOURCE_RECOVERED`）；DB 重建是確定事件，不受冷卻 |
+| 權限 | Job 獨立 SA，只有它有 `cdc_poc` dataEditor；監控 SA 只能觸發 / 查詢 Job，本身不能寫 BigQuery；DB 只用 monitor 唯讀帳號 |
+| 開關 | `AUTO_RESYNC`（tfvars `monitor_auto_resync`）預設 false；部署後須先手動跑一次 Job 當基準 |
+
+人工只剩「重開來源 CDC」（`sql/02_enable_cdc.sql`）；客戶重建腳本若本身會重開 CDC（A3），則完全不需人工，也不需給監控程式 DB 高權限。
+
+### 5.6 決策流程（依客戶回覆）
 
 ```
 客戶願意改流程？
@@ -167,12 +197,20 @@ backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更�
 | `F` | 表沒開 CDC 或 capture instance 缺欄位 | 無；log 列出層級 2 步驟 | ✅ F1、F2、F3 |
 | `DATA_GAP` | BQ 筆數少於來源（比對 pk ≤ BQ 最大 pk 的範圍） | 無；提示 backfill | ✅ G、F2 |
 | `SOURCE_DOWN` | 來源整台連不上 | 無 | 單元測試（C 未實測） |
+| `G`（`AUTO_RESYNC` 開啟） | 同 G | **觸發整個重來 Job**（Job 等 CDC 恢復） | 單元測試；端到端待做 |
+| `G_WAITING_FOR_CDC` | Job 執行中、來源 CDC 未恢復 | 無（ERROR，提醒跑 sql/02） | 單元測試 |
+| `DB_REBUILT` | DB 建立時間晚於上次成功整個重來 | 觸發整個重來 Job | 單元測試；端到端待做 |
+| `DATA_GAP` / `STREAM_LOST_RECORDS`（`AUTO_RESYNC` 開啟） | 來源 CDC 正常但資料不對 | 觸發整個重來 Job（30 分鐘冷卻） | 單元測試；端到端實測中**因盲點未觸發** |
+| `RESYNC_IN_PROGRESS` | Job 執行中 | 無 | 單元測試 |
+
+整個重來 Job 本身：雲端手動觸發實測成功（2026-11-27，約 2.5 分鐘，orders 886 / 886 逐筆一致）。
 
 ### 6.2 已知限制與改進項目
 
 | 項目 | 類型 | 優先 |
 |---|---|---|
 | F3 與 `FAILED_PERMANENTLY` 的 log 手動步驟需更新（RunStream） | 程式 | 高（避免維運人員照錯誤步驟操作） |
+| ~~遺失最新資料時筆數比對抓不到（Phase 7 端到端實測發現）~~ → 以 `DB_REBUILT` / G 觸發整個重來補上 | 盲點 | 已修正，待端到端驗證 |
 | 讀 Datastream stream log 判斷真正原因；交叉檢查網路問題 | 程式 | 中 |
 | `FAILED` 改為只記錄不 resume（Datastream 會自己重試），`PAUSED` 才 resume | 程式 | 中 |
 | 抓不到 BQ 多出來的殘留資料（需「連續多輪多出」判斷，要保存狀態） | 盲點 | 中 |
@@ -238,6 +276,7 @@ backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更�
 |---|---|
 | `terraform/` | 全部 GCP 資源（Cloud SQL、BigQuery、Datastream、監控程式） |
 | `sql/` | 建表、開 CDC、持續寫入、情境 F / F4 / G 製造、CDC 修復 |
-| `monitor-app/` | 監控程式與單元測試（18 項） |
+| `monitor-app/` | 監控程式、整個重來 Job（`app/resync.py`）與單元測試（44 項） |
+| `ops/cdc_resync.sh` | 本機版整個重來工具（與 Job 同邏輯） |
 | `docs/scenarios.md` | 各情境詳細時間線與待討論議題 |
 | `.claude/skills/poc-power` | 一鍵開關機 / 刪除 / 重建 |
