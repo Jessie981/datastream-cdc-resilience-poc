@@ -42,6 +42,9 @@ class SourceDB:
             "instance_reachable": False,
             "db_exists": None,
             "db_cdc_enabled": None,
+            # DB 建立到現在幾分鐘。用 DATEDIFF(create_date, GETDATE()) 在 SQL Server 端算，
+            # 兩者都是伺服器當地時間 → 與時區無關（客戶地端可能不是 UTC）
+            "db_age_minutes": None,
             "db_accessible": False,
             "tables": [],  # [{name, is_tracked_by_cdc, pk_column}]
             "capture_missing_columns": {},
@@ -53,7 +56,8 @@ class SourceDB:
         try:
             with self._connect("master") as conn, conn.cursor() as cur:
                 cur.execute(
-                    "SELECT is_cdc_enabled, state_desc FROM sys.databases WHERE name = %s",
+                    "SELECT is_cdc_enabled, state_desc, DATEDIFF(SECOND, create_date, GETDATE()) "
+                    "FROM sys.databases WHERE name = %s",
                     (self.cfg.db_name,),
                 )
                 row = cur.fetchone()
@@ -61,6 +65,7 @@ class SourceDB:
             result["db_exists"] = row is not None
             if row is not None:
                 result["db_cdc_enabled"] = bool(row[0])
+                result["db_age_minutes"] = None if row[2] is None else row[2] / 60
         except Exception as e:  # noqa: BLE001 - 任何錯誤都視為整台連不上，記下原因
             result["errors"].append(f"master: {type(e).__name__}: {e}")
             return result

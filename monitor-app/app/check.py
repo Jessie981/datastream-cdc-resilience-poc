@@ -59,11 +59,11 @@ def run_check(cfg: Config) -> dict[str, Any]:
         src.close()
 
     # ---------- 3b. 整個重來 Job 的狀態（有設定 Job 才查） ----------
-    resync_running, minutes_since_resync = False, None
+    resync_running, minutes_since_resync, minutes_since_ok_resync = False, None, None
     job_ops = ResyncJobOps(cfg) if cfg.resync_job_name else None
     if job_ops:
         try:
-            resync_running, minutes_since_resync = job_ops.status()
+            resync_running, minutes_since_resync, minutes_since_ok_resync = job_ops.status()
         except Exception as e:  # noqa: BLE001 - 查不到就當沒在跑，但記下來
             log("resync job status failed", severity="WARNING", error=f"{type(e).__name__}: {e}")
 
@@ -82,6 +82,8 @@ def run_check(cfg: Config) -> dict[str, Any]:
         table_gaps=gaps,
         resync_running=resync_running,
         minutes_since_last_resync=minutes_since_resync,
+        minutes_since_last_successful_resync=minutes_since_ok_resync,
+        db_age_minutes=source.get("db_age_minutes"),
     )
 
     # ---------- 4. 判斷 ----------

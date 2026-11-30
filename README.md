@@ -243,6 +243,8 @@ ops/cdc_resync.sh             # 執行（清空前會詢問確認）
 
 - 手動觸發：`gcloud run jobs execute cdc-poc-resync --region=asia-east1 --project=techcenter-dev`
 - 由監控程式自動觸發：tfvars 設 `monitor_auto_resync = true`（見「監控程式」的 `AUTO_RESYNC`）
+  - 偵測到 DB 重建（看到 G，或 DB 建立時間比上次成功整個重來還新）就啟動 Job；Job 會**等來源 CDC 恢復**（最多 120 分鐘）才清空 BigQuery
+  - ⚠️ **第一次部署後，先手動跑一次 Job 當基準**：監控程式用「上次成功整個重來的時間」判斷 DB 有沒有被重建，沒有紀錄時無法判斷
 
 > 狀態：2026-11-25 搭配情境 G 實測成功（約 3 分鐘比對一致）。stream 若為 `FAILED_PERMANENTLY`（DB 重建可能造成），腳本會自動用 RunStream 從最新位置恢復後再全部重新同步。
 
@@ -267,6 +269,9 @@ Cloud Run 上的 Python 3.12 服務，由 Cloud Scheduler 定時呼叫 `POST /ch
 | `RETENTION_EXCEEDED` | 停機時間超過 CDC retention（情境 E） | resume + 全部 backfill |
 | `DATA_GAP` | stream RUNNING 但 BigQuery 筆數少於來源 | `AUTO_RESYNC` 開啟：**觸發整個重來 Job**；關閉：log 提示人工處理 |
 | `STREAM_LOST_RECORDS` | stream `FAILED_PERMANENTLY`（CDC 變更紀錄遺失，常見於 DB 重建後） | 同上 |
+| `G`（`AUTO_RESYNC` 開啟時） | DB 不存在或 DB 層 CDC 消失 | **啟動整個重來 Job**，由 Job 等待 CDC 恢復；log 列出「請跑 sql/02」 |
+| `G_WAITING_FOR_CDC` | Job 已啟動，來源 CDC 還沒恢復 | 無（ERROR，提醒維運人員跑 sql/02） |
+| `DB_REBUILT` | DB 建立時間比上次**成功**整個重來還新（重建腳本馬上重開 CDC，監控沒看到 G 也抓得到） | `AUTO_RESYNC` 開啟：觸發整個重來 Job |
 | `RESYNC_IN_PROGRESS` | 整個重來 Job 執行中 | 無（BigQuery 正在重灌，不判斷缺口） |
 | `*_AFTER_RESYNC` | 30 分鐘內才整個重來過，資料仍不對 | 無；需人工檢查 |
 
@@ -292,7 +297,8 @@ Cloud Run 上的 Python 3.12 服務，由 Cloud Scheduler 定時呼叫 `POST /ch
 | `DRY_RUN` | `false` | `true` 時只判斷不執行 resume / backfill |
 | `AUTO_RESYNC` | `false` | `true` 時，來源 CDC 已正常但資料不對（`DATA_GAP`、CDC 變更紀錄遺失、DB 重建後剛恢復）就自動觸發「整個重來」Job（tfvars：`monitor_auto_resync`） |
 | `RESYNC_JOB_NAME` | （Terraform 帶入） | 整個重來 Job 的完整名稱 |
-| `RESYNC_COOLDOWN_MIN` | `30` | 上次整個重來後幾分鐘內不再自動觸發 |
+| `RESYNC_COOLDOWN_MIN` | `30` | 上次整個重來後幾分鐘內不再自動觸發（只限「看到缺口」這類推測型觸發；DB 重建不受限） |
+| `WAIT_FOR_CDC_MIN` | `120` | （Job 用）來源 CDC 還沒恢復時最多等幾分鐘；等待期間不動 BigQuery（tfvars：`resync_wait_for_cdc_min`） |
 
 ### 部署監控程式
 

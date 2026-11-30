@@ -61,7 +61,10 @@ class Observation:
     table_gaps: list[TableGap] = field(default_factory=list)
     # 「整個重來」Job
     resync_running: bool = False
-    minutes_since_last_resync: float | None = None
+    minutes_since_last_resync: float | None = None             # 最近一次開始（任何結果），用於冷卻
+    minutes_since_last_successful_resync: float | None = None  # 最近一次成功的開始
+    # 來源 DB 建立到現在幾分鐘（sys.databases.create_date，在 SQL Server 端算，與時區無關）
+    db_age_minutes: float | None = None
 
 
 @dataclass
@@ -98,6 +101,24 @@ def _manual_tier2(tables: list[str], columns: dict[str, list[str]]) -> list[str]
         "4. 比對筆數",
     ]
     return steps
+
+
+# 偵測到 DB 重建時，人只需要重開 CDC；其餘交給整個重來 Job
+MANUAL_REENABLE_CDC = [
+    "DB 被重建：整個重來 Job 已啟動，正在等待來源 CDC 恢復（等待期間不會動 BigQuery）",
+    "請執行：sql/02_enable_cdc.sql（重開 DB / 表 CDC，重建 datastream / monitor 使用者對應）",
+    "如有其他表：sql/05_reenable_cdc.sql MODE=fix",
+    "CDC 恢復後，Job 會自動清空 BigQuery 的 dbo_* 表 → 全部 backfill → 比對",
+]
+
+
+def db_rebuilt_since_last_resync(obs: "Observation") -> bool:
+    """DB 建立時間比上次「成功」整個重來的開始時間還新 → DB 在上次修好後又被重建。
+    兩邊都用「距今幾分鐘」比較，避開 SQL Server 當地時間與 UTC 的時區差。
+    沒有成功的整個重來紀錄時無法判斷 → False（部署後要先手動跑一次 Job 當基準）。"""
+    return (obs.db_age_minutes is not None
+            and obs.minutes_since_last_successful_resync is not None
+            and obs.db_age_minutes < obs.minutes_since_last_successful_resync)
 
 
 RESYNC_MANUAL = [
@@ -138,12 +159,7 @@ def decide(obs: Observation, cfg_heartbeat_threshold_min: float, cfg_cdc_retenti
             summary="來源 SQL Server 連不上，不 resume stream（等來源恢復）",
         )
 
-    # 1b. 整個重來 Job 執行中：BigQuery 正在清空 / 重灌，任何筆數判斷都不準 → 等它完成
-    if obs.resync_running:
-        return Decision(scenario="RESYNC_IN_PROGRESS", severity="INFO",
-                        summary="整個重來 Job 執行中，本輪不判斷資料缺口")
-
-    # 2. 情境 G：依「來源 DB 實際狀態」判定（DB 不存在 / DB 層 CDC 消失）
+    # 情境 G 的訊號：依「來源 DB 實際狀態」判定（DB 不存在 / DB 層 CDC 消失）
     #    注意：stream 上的 SQLSERVER_MISSING_DATABASE 會一直留著直到 resume，
     #    所以不能單看它判定 G，否則人工重開 CDC 後也永遠不會 resume。
     g_signals = []
@@ -151,9 +167,33 @@ def decide(obs: Observation, cfg_heartbeat_threshold_min: float, cfg_cdc_retenti
         g_signals.append("db_missing")
     if obs.db_cdc_enabled is False:
         g_signals.append("db_cdc_disabled")
+    source_not_ready = bool(g_signals) or not obs.db_accessible
+
+    # 1b. 整個重來 Job 執行中
+    if obs.resync_running:
+        if source_not_ready:
+            # Job 在等來源 CDC 恢復：仍是 ERROR，維運人員要看得到「請跑 sql/02」
+            return Decision(scenario="G_WAITING_FOR_CDC", severity="ERROR",
+                            summary="來源 DB 被重建，整個重來 Job 正在等待 CDC 恢復",
+                            manual_steps=MANUAL_REENABLE_CDC)
+        # BigQuery 正在清空 / 重灌，任何筆數判斷都不準 → 等它完成
+        return Decision(scenario="RESYNC_IN_PROGRESS", severity="INFO",
+                        summary="整個重來 Job 執行中，本輪不判斷資料缺口")
+
+    # 2. 情境 G
     if g_signals:
         if REASON_MISSING_DATABASE in obs.stream_error_reasons:
             g_signals.append(REASON_MISSING_DATABASE)
+        if auto_resync:
+            # 補盲點（2026-11-27 端到端實測）：不等缺口出現，偵測到 DB 重建就先啟動 Job，
+            # 由 Job 等 CDC 恢復後整個重來。DB 重建是確定事件 → 不受冷卻限制
+            return Decision(
+                scenario="G",
+                severity="ERROR",
+                summary=f"來源 DB 疑似整個被重建（{', '.join(g_signals)}）→ 啟動整個重來 Job，等待 CDC 恢復",
+                actions=[ACTION_RESYNC],
+                manual_steps=MANUAL_REENABLE_CDC,
+            )
         return Decision(
             scenario="G",
             severity="ERROR",
@@ -163,6 +203,14 @@ def decide(obs: Observation, cfg_heartbeat_threshold_min: float, cfg_cdc_retenti
 
     # 3. DB 存在但 monitor 帳號進不去（使用者對應消失等）
     if not obs.db_accessible:
+        if auto_resync:
+            return Decision(
+                scenario="DB_ACCESS_DENIED",
+                severity="ERROR",
+                summary="來源 DB 存在但 monitor 帳號無法存取（DB 重建後使用者對應消失）→ 啟動整個重來 Job 等待",
+                actions=[ACTION_RESYNC],
+                manual_steps=MANUAL_REENABLE_CDC,
+            )
         return Decision(
             scenario="DB_ACCESS_DENIED",
             severity="ERROR",
@@ -178,6 +226,17 @@ def decide(obs: Observation, cfg_heartbeat_threshold_min: float, cfg_cdc_retenti
             summary="部分表 CDC 失效，不自動處理",
             manual_steps=_manual_tier2(obs.tables_without_cdc, obs.capture_missing_columns),
         )
+
+    # 4b. DB 在上次成功整個重來之後又被重建（補盲點：重建腳本馬上重開 CDC 時，監控看不到 G）
+    #     來源 CDC 已正常（G、F 檢查都通過）→ 直接整個重來。確定事件 → 不受冷卻限制；
+    #     整個重來成功後「上次成功時間」會比 DB 建立時間新，不會重複觸發
+    if db_rebuilt_since_last_resync(obs):
+        summary = (f"來源 DB 在 {obs.db_age_minutes:.0f} 分鐘前被重建，晚於上次成功整個重來"
+                   f"（{obs.minutes_since_last_successful_resync:.0f} 分鐘前），重建期間的變更可能遺失")
+        if auto_resync:
+            return Decision(scenario="DB_REBUILT", severity="WARNING", summary=f"{summary} → 自動整個重來",
+                            actions=[ACTION_RESYNC])
+        return Decision(scenario="DB_REBUILT", severity="ERROR", summary=summary, manual_steps=RESYNC_MANUAL)
 
     state = obs.stream_state
 

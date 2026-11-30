@@ -39,6 +39,7 @@ class Config:
     resync_cooldown_min: float    # 上次整個重來後幾分鐘內不再觸發，避免反覆清空
     freshness_wait_sec: int       # 整個重來：backfill 完成後等 BigQuery freshness 再比對
     backfill_timeout_sec: int     # 整個重來：等 backfill 完成的上限
+    wait_for_cdc_min: float       # 整個重來：來源 CDC 未恢復時最多等幾分鐘（偵測到 DB 重建就先啟動 Job 等待）
 
     @property
     def stream_name(self) -> str:
@@ -74,4 +75,5 @@ def load_config() -> Config:
         resync_cooldown_min=float(_env("RESYNC_COOLDOWN_MIN", "30")),
         freshness_wait_sec=int(_env("FRESHNESS_WAIT_SEC", "90")),
         backfill_timeout_sec=int(_env("BACKFILL_TIMEOUT_SEC", "1800")),
+        wait_for_cdc_min=float(_env("WAIT_FOR_CDC_MIN", "120")),
     )

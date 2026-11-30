@@ -155,3 +155,8 @@ variable "monitor_resync_cooldown_min" {
   default     = 30
 }
 
+variable "resync_wait_for_cdc_min" {
+  description = "整個重來 Job 在來源 CDC 未恢復時最多等幾分鐘（偵測到 DB 重建就先啟動 Job 等待；Job timeout 為 3 小時）"
+  type        = number
+  default     = 120
+}

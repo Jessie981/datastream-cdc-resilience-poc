@@ -55,8 +55,8 @@ resource "google_cloud_run_v2_job" "resync" {
 
     template {
       service_account = google_service_account.resync.email
-      timeout         = "3600s"
-      max_retries     = 0 # 失敗不自動重跑：清空表是破壞性動作，交給下一輪監控判斷
+      timeout         = "10800s" # 最多等 CDC 恢復 120 分鐘 + 清空 / backfill / 比對
+      max_retries     = 0        # 失敗不自動重跑：清空表是破壞性動作，交給下一輪監控判斷
 
       containers {
         image   = var.monitor_image
@@ -112,6 +112,10 @@ resource "google_cloud_run_v2_job" "resync" {
         env {
           name  = "BACKFILL_TIMEOUT_SEC"
           value = "1800"
+        }
+        env {
+          name  = "WAIT_FOR_CDC_MIN"
+          value = tostring(var.resync_wait_for_cdc_min)
         }
       }
     }

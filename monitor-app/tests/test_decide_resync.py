@@ -39,12 +39,19 @@ class ResyncTest(unittest.TestCase):
         self.assertEqual(d.actions, [ACTION_RESYNC])
 
     # ---------- 不觸發 ----------
-    def test_never_resync_while_source_still_broken(self):
-        # DB 重建後、CDC 還沒重開：一定不能清 BigQuery
+    def test_g_starts_waiting_job_and_tells_operator(self):
+        # 補盲點：DB 重建後、CDC 還沒重開 → 先啟動 Job（Job 會等 CDC，不會動 BigQuery）
         d = run(Observation(stream_state="FAILED", stream_error_reasons=[REASON_MISSING_DATABASE],
                             db_cdc_enabled=False, db_accessible=False, table_gaps=[GAP]))
         self.assertEqual(d.scenario, "G")
-        self.assertEqual(d.actions, [])
+        self.assertEqual(d.actions, [ACTION_RESYNC])
+        self.assertEqual(d.severity, "ERROR", "維運人員仍要看得到")
+        self.assertTrue(any("sql/02" in s for s in d.manual_steps))
+
+    def test_g_ignores_cooldown(self):
+        # DB 重建是確定事件，不受冷卻限制
+        d = run(Observation(stream_state="RUNNING", db_cdc_enabled=False, minutes_since_last_resync=5))
+        self.assertEqual(d.actions, [ACTION_RESYNC])
 
     def test_never_resync_when_table_without_cdc(self):
         d = run(Observation(stream_state="RUNNING", tables_without_cdc=["orders"], table_gaps=[GAP]))
@@ -88,6 +95,68 @@ class ResyncTest(unittest.TestCase):
         d = run(Observation(stream_state="FAILED", stream_error_reasons=[REASON_MISSING_DATABASE],
                             minutes_since_stream_update=60), auto=False)
         self.assertEqual(d.actions, [ACTION_RESUME])
+
+
+    # ---------- 補盲點：Job 等待中 ----------
+    def test_waiting_for_cdc_is_visible_and_not_retriggered(self):
+        d = run(Observation(stream_state="FAILED", db_cdc_enabled=False, db_accessible=False,
+                            resync_running=True))
+        self.assertEqual(d.scenario, "G_WAITING_FOR_CDC")
+        self.assertEqual(d.severity, "ERROR")
+        self.assertEqual(d.actions, [])
+        self.assertTrue(any("sql/02" in s for s in d.manual_steps))
+
+    def test_db_access_denied_starts_waiting_job(self):
+        d = run(Observation(stream_state="FAILED", db_accessible=False))
+        self.assertEqual(d.actions, [ACTION_RESYNC])
+
+    # ---------- 補盲點：DB 建立時間 ----------
+    def test_db_rebuilt_after_last_resync_triggers(self):
+        # 重建腳本馬上重開 CDC：監控看不到 G，但 DB 建立時間（20 分鐘前）比上次成功重來（2 天前）新
+        d = run(Observation(stream_state="RUNNING", db_age_minutes=20,
+                            minutes_since_last_successful_resync=2880, minutes_since_last_resync=2880))
+        self.assertEqual(d.scenario, "DB_REBUILT")
+        self.assertEqual(d.actions, [ACTION_RESYNC])
+
+    def test_db_rebuilt_ignores_cooldown(self):
+        # 上次重來 10 分鐘前失敗，DB 5 分鐘前又被重建 → 仍要觸發
+        d = run(Observation(stream_state="RUNNING", db_age_minutes=5,
+                            minutes_since_last_successful_resync=600, minutes_since_last_resync=10))
+        self.assertEqual(d.actions, [ACTION_RESYNC])
+
+    def test_no_retrigger_after_successful_resync(self):
+        # 整個重來成功後：上次成功（8 分鐘前）比 DB 建立（40 分鐘前）新 → 不再觸發
+        d = run(Observation(stream_state="RUNNING", db_age_minutes=40,
+                            minutes_since_last_successful_resync=8))
+        self.assertEqual(d.scenario, "HEALTHY")
+
+    def test_no_baseline_no_db_rebuilt_trigger(self):
+        # 沒有成功的整個重來紀錄 → 無法判斷，不觸發（部署後要先手動跑一次 Job）
+        d = run(Observation(stream_state="RUNNING", db_age_minutes=20))
+        self.assertEqual(d.scenario, "HEALTHY")
+
+    def test_failed_resync_does_not_count_as_baseline(self):
+        # 上次重來失敗（只有 any、沒有 successful 比 DB 新）→ 仍視為重建後未修好
+        d = run(Observation(stream_state="RUNNING", db_age_minutes=30,
+                            minutes_since_last_resync=10, minutes_since_last_successful_resync=900))
+        self.assertEqual(d.actions, [ACTION_RESYNC])
+
+    def test_db_rebuilt_but_table_without_cdc_is_f_not_resync(self):
+        d = run(Observation(stream_state="RUNNING", db_age_minutes=20,
+                            minutes_since_last_successful_resync=2880, tables_without_cdc=["orders"]))
+        self.assertEqual(d.scenario, "F")
+        self.assertEqual(d.actions, [])
+
+    def test_auto_off_db_rebuilt_gives_manual(self):
+        d = run(Observation(stream_state="RUNNING", db_age_minutes=20,
+                            minutes_since_last_successful_resync=2880), auto=False)
+        self.assertEqual(d.scenario, "DB_REBUILT")
+        self.assertEqual(d.actions, [])
+
+    def test_auto_off_g_unchanged(self):
+        d = run(Observation(stream_state="FAILED", db_cdc_enabled=False), auto=False)
+        self.assertEqual(d.scenario, "G")
+        self.assertEqual(d.actions, [])
 
 
 if __name__ == "__main__":

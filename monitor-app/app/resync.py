@@ -1,7 +1,7 @@
 """Cloud Run Job：CDC 接回來時「整個重來」。
 
 邏輯與 ops/cdc_resync.sh 相同（2026-11-25 搭配情境 G 實測成功），差別是不互動確認：
-  1. 檢查來源 DB / 表 CDC（沒開 → 結束，不動 BigQuery）
+  1. 檢查來源 DB / 表 CDC；沒開就等待（最多 WAIT_FOR_CDC_MIN 分鐘），逾時結束，不動 BigQuery
   2. Stream 狀態：PAUSED → resume；FAILED / STARTING → 等 Datastream 自動恢復；
      FAILED_PERMANENTLY → RunStream 從最新位置開始（整個重來會全部 backfill，遺失的變更不影響）
   3. TRUNCATE dataset 內所有 <schema>_* 表（不刪 dataset：Datastream 寫入目標是它，刪了同步會失敗）
@@ -44,32 +44,50 @@ def _wait_running(ds: DatastreamOps, timeout_sec: int = 300) -> str:
     return state
 
 
+def _source_not_ready(source: dict) -> str | None:
+    """來源還不能整個重來的原因；可以就回傳 None。"""
+    if not source["instance_reachable"]:
+        return "source unreachable"
+    if source["db_exists"] is False:
+        return "database does not exist"
+    if source["db_cdc_enabled"] is False:
+        return "DB-level CDC is not enabled"
+    if not source["db_accessible"]:
+        return "monitor account cannot open the DB (user mapping gone after rebuild)"
+    no_cdc = [t["name"] for t in source["tables"] if not t["is_tracked_by_cdc"]]
+    if no_cdc:
+        return f"tables without CDC: {', '.join(sorted(no_cdc))}"
+    return None
+
+
 def run(cfg: Config) -> int:
     ds = DatastreamOps(cfg)
     bq = BigQueryChecks(cfg)
     src = SourceDB(cfg, _read_secret(cfg))
     started = time.time()
     try:
-        # ---------- 1. 來源 CDC ----------
-        source = src.observe()
-        if not source["instance_reachable"]:
-            log("resync aborted: source unreachable", severity="ERROR", step=STEP, errors=source["errors"])
-            return 1
-        if source["db_exists"] is False or source["db_cdc_enabled"] is False:
-            log("resync aborted: DB-level CDC is not enabled; run sql/02_enable_cdc.sql first",
-                severity="ERROR", step=STEP)
-            return 1
-        if not source["db_accessible"]:
-            log("resync aborted: monitor account cannot open the DB (user mapping gone after rebuild); "
-                "run sql/02_enable_cdc.sql first", severity="ERROR", step=STEP, errors=source["errors"])
-            return 1
-        no_cdc = [t["name"] for t in source["tables"] if not t["is_tracked_by_cdc"]]
-        if no_cdc:
-            log("resync aborted: tables without CDC; run sql/05_reenable_cdc.sql MODE=fix first",
-                severity="ERROR", step=STEP, tables_without_cdc=no_cdc)
-            return 1
+        # ---------- 1. 來源 CDC（等待模式） ----------
+        # 監控程式偵測到 DB 重建就會先啟動 Job，此時來源 CDC 可能還沒重開 →
+        # 每 30 秒檢查一次，最多等 WAIT_FOR_CDC_MIN 分鐘。等待期間絕不動 BigQuery。
+        wait_deadline = time.time() + cfg.wait_for_cdc_min * 60
+        waited_logged = 0.0
+        while True:
+            source = src.observe()
+            reason = _source_not_ready(source)
+            if reason is None:
+                break
+            if time.time() >= wait_deadline:
+                log(f"resync aborted: source CDC not ready after {cfg.wait_for_cdc_min:g} min ({reason}); "
+                    "BigQuery untouched", severity="ERROR", step=STEP, errors=source["errors"])
+                return 1
+            if time.time() - waited_logged >= 300:  # 每 5 分鐘記一次，避免 log 太多
+                log(f"resync waiting for source CDC: {reason}", severity="WARNING", step=STEP,
+                    hint="run sql/02_enable_cdc.sql (and sql/05_reenable_cdc.sql MODE=fix)")
+                waited_logged = time.time()
+            time.sleep(30)
         src_tables = sorted(t["name"] for t in source["tables"])
-        log("resync: source CDC ok", step=STEP, tables=src_tables)
+        log("resync: source CDC ok", step=STEP, tables=src_tables,
+            waited_minutes=round((time.time() - started) / 60, 1))
 
         # ---------- 2. Stream 狀態 ----------
         state = ds.state()

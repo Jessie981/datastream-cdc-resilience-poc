@@ -261,6 +261,8 @@ Cloud Scheduler ──(OIDC)──▶ Cloud Run 監控服務
      - **盲點（端到端實測發現，已記入 `docs/scenarios.md` 待討論議題 5）**：遺失的是最新資料時，筆數比對（pk ≤ BQ 最大 pk）抓不到；有持續寫入時延遲 1–2 輪，**沒有新寫入時永遠抓不到**。改進方向：記住「剛發生過 G」→ CDC 恢復就直接觸發整個重來（對應主管想法）／比對總筆數持續不一致／寫標記資料
      - **端到端實測（2026-11-27 16:00–16:46）**：監控程式判定 `G` 正確且未亂動；人工 `02` 後 8 輪都 `HEALTHY`，**未觸發整個重來**，BQ 實際少 8 筆（DB 重建後 5 筆 + CDC 重開後 3 筆：Datastream 自動恢復時從恢復當下位置讀，跳過中間變更）。→ **「記住剛發生過 G，CDC 恢復就直接整個重來」升級為必做**（需在 Cloud Run 外存狀態）
      - ✅ 手動觸發雲端 Job 驗證（2026-11-27 17:34）：約 2.5 分鐘、orders 886 / 886 逐筆一致，Job 在雲端正常運作
+     - ✅ **補盲點程式完成（2026-11-30）**：44 個單元測試通過（Python 3.12）；Terraform validate 通過。**待做：build v3、apply、手動跑一次 Job 當基準、端到端實測、更新報告**
+       - 實作細節：DB 年齡用 `DATEDIFF(SECOND, create_date, GETDATE())` 在 SQL Server 端算（與時區無關），與「上次成功整個重來距今分鐘數」比較；`job_ops.status()` 回傳 (running, 上次任何開始, 上次成功開始)；冷卻只用「上次任何開始」且只套用在推測型觸發（DATA_GAP / LOST_RECORDS / G_SOURCE_RECOVERED），G / DB_ACCESS_DENIED / DB_REBUILT 不受冷卻；新判定 `DB_REBUILT`、`G_WAITING_FOR_CDC`；Job 步驟 1 等待模式（`_source_not_ready`，有單元測試）
      - **下次（補盲點，2026-11-27 討論定案）**：不另存狀態，改成「**偵測到 G 就立刻啟動整個重來 Job，由 Job 等 CDC 恢復**」——Job 正在執行本身就是記憶
        - `app/resync.py`：步驟 1 改為等待模式：來源 DB / 表 CDC 未恢復時每 30 秒檢查一次，最多 `WAIT_FOR_CDC_MIN`（預設 120 分鐘），恢復後才繼續清空 → backfill → 比對；逾時則結束並寫 ERROR log（**等待期間絕不動 BigQuery**）
        - **觸發條件改良（使用者追問「穩嗎」後發現的問題）**：監控每 5 分鐘一輪，若客戶重建腳本馬上重開 CDC，「G 狀態」可能只維持幾秒，監控看不到 G → 不會觸發。改用**來源 DB 的建立時間** `sys.databases.create_date`：**DB 建立時間 > 最近一次整個重來 Job 的開始時間** → DB 在上次修好後又被重建 → 觸發。不受時間差影響、不用另存狀態（上次重來時間從 Job execution 紀錄查）
