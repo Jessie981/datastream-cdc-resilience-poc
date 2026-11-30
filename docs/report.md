@@ -102,13 +102,16 @@ G 重測時，人工重開 CDC 後**沒有任何 resume 呼叫**，stream 約 50
 
 ### 5.1 Plan A：根本解法（說服客戶調整流程）
 
+> 2026-11-30 調整：原 A3（流程照舊、腳本最後加「重開 CDC → backfill」）每次更新仍會斷、仍要整個重來，不是根本解法，已併入 B1 的做法之一。
+
 | 方案 | 做法 | 適用 | 注意 |
 |---|---|---|---|
 | **A1（推薦）** | 不刪 DB / 表；新資料進暫存表後 `MERGE` 到正式表 | 資料部分變動 | ❌ 不可用 rename 換表（等同 F1）；⚠️ 不建議全刪全插（CDC 不斷但每次同步整張表，費用高） |
 | A2 | 不用 CDC，重建完整批匯入 BigQuery | 資料每次幾乎全換 | 失去即時性 |
-| A3（退讓） | 流程照舊，重建腳本最後加「重開 CDC → backfill」 | 客戶只願小改 | backfill 期間 BQ 不完整（除非 5.3 的不清表作法可行） |
 
 ### 5.2 Plan B：客戶完全不調整
+
+共同代價：每次 DB 重建後都要整個重來，`TRUNCATE` 到 backfill 完成之間 BigQuery 為空或不完整（PoC 約數分鐘，客戶大表可能數小時）。需客戶知情同意；可排離峰，或待 5.3「不清表的 backfill」驗證後消除空窗。
 
 | 方案 | 做法 | 疑慮 |
 |---|---|---|
@@ -120,13 +123,13 @@ G 重測時，人工重開 CDC 後**沒有任何 resume 呼叫**，stream 約 50
 
 | 做法 | 高權限在誰手上 | 客戶配合 | 狀態 |
 |---|---|---|---|
-| 給監控程式 sysadmin 帳號 | GCP 端程式 | 交出伺服器層級高權限帳號（多數企業不同意） | 技術上可行（Cloud SQL 上用 `sqlserver` 驗證過指令） |
-| 客戶重建腳本最後加 `sp_cdc_enable_db` / `enable_table`（= A3） | 客戶自己的腳本 | 修改腳本 | 3b 實測：重建後 8 秒重開 CDC，監控以 `DB_REBUILT` 觸發，完全自動 |
+| **客戶重建腳本最後加 `sp_cdc_enable_db` / `enable_table`**（推薦，原 A3） | 客戶自己的腳本 | 修改腳本 | 3b 實測：重建後 8 秒重開 CDC，監控以 `DB_REBUILT` 觸發，完全自動 |
 | 客戶 DB 伺服器上的 SQL Server Agent 排程（每 1–5 分鐘檢查 `is_cdc_enabled`，沒開就開） | 客戶自己的伺服器 | 允許安裝一次排程；不改流程、不交權限 | 未實測（需在客戶地端驗證；job 需以 sysadmin 等級身分執行 `sp_cdc_enable_db`，由客戶 DBA 建立即可） |
+| 給監控程式 sysadmin 帳號 | GCP 端程式 | 交出伺服器層級高權限帳號（多數企業不同意） | 技術上可行（Cloud SQL 上用 `sqlserver` 驗證過指令） |
 
 ### 5.3 待實測：不清 BigQuery 表的 backfill
 
-backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更新）。完成後刪除 `source_timestamp` 早於 backfill 開始時間的列，即為來源已不存在的資料。可行的話，A3 / B1 都不會造成 BigQuery 空窗。
+backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更新）。完成後刪除 `source_timestamp` 早於 backfill 開始時間的列，即為來源已不存在的資料。可行的話，Plan B 的整個重來都不會造成 BigQuery 空窗。
 
 ### 5.4 修復策略：整個重來 vs 逐表修復
 
@@ -176,7 +179,7 @@ backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更�
 | 權限 | Job 獨立 SA，只有它有 `cdc_poc` dataEditor；監控 SA 只能觸發 / 查詢 Job，本身不能寫 BigQuery；DB 只用 monitor 唯讀帳號 |
 | 開關 | `AUTO_RESYNC`（tfvars `monitor_auto_resync`）預設 false；部署後須先手動跑一次 Job 當基準 |
 
-人工只剩「重開來源 CDC」（`sql/02_enable_cdc.sql`）；客戶重建腳本若本身會重開 CDC（A3），則完全不需人工，也不需給監控程式 DB 高權限。
+人工只剩「重開來源 CDC」（`sql/02_enable_cdc.sql`）；客戶重建腳本若本身會重開 CDC（B1 推薦做法），則完全不需人工，也不需給監控程式 DB 高權限。
 
 ### 5.6 決策流程（依客戶回覆）
 
@@ -185,11 +188,9 @@ backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更�
 ├─ 是 → 資料每次幾乎全換？
 │        ├─ 是 → A2（整批匯入，不用 CDC）
 │        └─ 否 → A1（MERGE）
-└─ 否 → 願意在腳本最後加一步？
-         ├─ 是 → A3
-         └─ 否 → 能給 sysadmin 等級帳號，或讓我們裝自動開 CDC 的 Agent 排程？
-                  ├─ 是 → B1（全自動修復）
-                  └─ 否 → B2（偵測 + 一鍵修復）
+└─ 否 → 能自動重開 CDC？（腳本最後加一步／裝 Agent 排程／給 sysadmin）
+         ├─ 是 → B1（全自動修復）
+         └─ 否 → B2（偵測 + 一鍵修復）
 所有路徑：導入監控程式；B3（GCP 整批拉）可作為任何路徑的備援 / 對帳
 ```
 
