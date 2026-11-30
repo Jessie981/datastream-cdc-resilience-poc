@@ -1,6 +1,6 @@
 # Datastream CDC 斷線偵測與自動恢復 PoC：分析報告（技術版）
 
-> 版本：2026-11-25 草稿、2026-11-30 更新（Phase 7：自動整個重來、端到端實測發現的盲點）。客戶回覆 [customer-questions.md](customer-questions.md) 後，更新「建議方案」的定案部分。
+> 版本：2026-11-25 草稿、2026-11-30 定稿（Phase 7：自動整個重來端到端實測成功）。客戶回覆 [customer-questions.md](customer-questions.md) 後，更新「建議方案」的定案部分。
 > 詳細測試紀錄與時間線：[scenarios.md](scenarios.md)。給 PM / 客戶的精簡版另以分享文件提供。
 
 ## 1. 摘要
@@ -18,9 +18,9 @@
 5. **Datastream 的錯誤代碼常常誤導**（例如網路被擋卻回報 `WRONG_HOSTNAME`），Datastream 自己的 log 與錯誤詳情才準確。
 6. **重建 CDC capture instance 會讓 stream 永久失敗**（`FAILED_PERMANENTLY`），要用 RunStream（Recover）才能恢復。
 7. **DB 重建後遺失的範圍無法預測，筆數比對也可能漏掉**（Phase 7 端到端實測）：遺失 8 筆，含 CDC 重開後立刻寫入的 3 筆（Datastream 自動恢復時從恢復當下位置讀）；遺失的是最新資料，`pk ≤ BQ 最大 pk` 的比對 40 分鐘都沒發現。**DB 一被重建就應整個重來，不能等缺口出現**。DB 重建也可能造成 `FAILED_PERMANENTLY`（`SQLSERVER_CDC_LOST_RECORDS`）。
-8. **整個重來已自動化**（Phase 7）：Cloud Run Job `cdc-poc-resync`（清空 → 全部 backfill → 比對，雲端實測約 2.5 分鐘逐筆一致）；監控程式偵測到 DB 重建（G，或 DB 建立時間晚於上次成功整個重來）即觸發，Job 等來源 CDC 恢復後才動 BigQuery。完整流程最終驗證待做。
+8. **整個重來已自動化**（Phase 7）：Cloud Run Job `cdc-poc-resync`（清空 → 全部 backfill → 比對，雲端實測約 2.5 分鐘逐筆一致）；監控程式偵測到 DB 重建（G，或 DB 建立時間晚於上次成功整個重來）即觸發，Job 等來源 CDC 恢復後才動 BigQuery。**端到端實測成功**（2026-11-30）：「重建後 10 分鐘才重開 CDC」約 13 分鐘、「重建腳本 8 秒後就重開 CDC」約 7 分鐘，兩者都在下一輪監控（≤ 5 分鐘）自動觸發，894 / 894、899 / 899 逐筆一致，成功後不重複觸發。
 
-**建議**：根本解法優先（A1：不刪 DB / 表，改用 `MERGE` 更新）；客戶不願調整時，採監控程式自動修復（B1）或偵測 + 一鍵修復（B2）。**不論哪個方案，監控程式都必須導入。**
+**建議**：根本解法優先（A1：不刪 DB / 表，改用 `MERGE` 更新）；客戶不願調整時，採監控程式自動修復（B1）或偵測 + 一鍵修復（B2），從 GCP 整批拉（B3）作為備援。B1 唯一卡關是 DB 層 CDC 需 sysadmin 才能重開，可改由客戶腳本或客戶端排程代做（5.2）。**不論哪個方案，監控程式都必須導入。**
 
 ## 2. 測試環境
 
@@ -41,7 +41,7 @@ IaC 全部以 Terraform 管理，可一鍵開關機 / 刪除 / 重建（`/poc-po
 |---|---|---|---|---|
 | **A** 網路斷線（32 分鐘） | ✅ 約 25 秒 `FAILED`（錯誤代碼誤導：`WRONG_HOSTNAME`） | `STREAM_DOWN`，冷卻機制有效（32 分鐘 resume 3 次） | ✅ 全自動：網路恢復後約 30 秒 `RUNNING` | ✅ 951 筆逐筆一致，不需 backfill |
 | **D** 人為暫停（13 分鐘） | —（刻意暫停） | 冷卻 10 分鐘後自動 resume | ✅ 全自動：12.5 分鐘 | ✅ 421 筆逐筆一致，不需 backfill |
-| **G** 整個 DB 重建（客戶實況） | ✅ 約 30 秒 `FAILED`（`SQLSERVER_MISSING_DATABASE`，訊息誤導） | 判定 `G`、不亂 resume；恢復後 `DATA_GAP` 抓到缺口 | ⚠️ 部分自動：人工重開 CDC → Datastream 自己恢復 → 人工 backfill | ⚠️ 不 backfill 會**靜默缺資料**；backfill 後 873 筆一致 |
+| **G** 整個 DB 重建（客戶實況） | ✅ 約 30 秒 `FAILED`（`SQLSERVER_MISSING_DATABASE`，訊息誤導） | 判定 `G` / `DB_REBUILT` → **自動觸發整個重來 Job**（v3） | ✅ 人工只跑 `sql/02`（重建腳本會重開 CDC 時完全自動），其餘自動：約 7–13 分鐘 | ⚠️ 不 backfill 會**靜默缺資料**；自動整個重來後 894 / 899 筆逐筆一致 |
 | **F1** 表刪除重建 | ❌ **完全沒察覺** | 第一輪判定 `F` | ❌ 人工：重開 CDC → **清 BQ 表** → backfill | ⚠️ 不清 BQ 會**殘留 95 筆舊資料**；清表後 864 筆一致 |
 | **F2** 新增資料表 | ❌ **不知道新表存在** | 判定 `F`，開 CDC 後判定 `DATA_GAP` | ❌ 人工：開 CDC → backfill | ⚠️ 開 CDC 後**原有資料不會自動 backfill**；backfill 後 102 筆一致 |
 | **F3** 加欄位 | ❌ **完全沒察覺** | 判定 `F`（缺欄位） | ❌ 人工：重建 capture instance → **stream `FAILED_PERMANENTLY`** → RunStream → backfill | ⚠️ 筆數正確但新欄位不進 BQ；恢復後 BQ 自動加欄位，865 筆一致 |
@@ -112,9 +112,17 @@ G 重測時，人工重開 CDC 後**沒有任何 resume 呼叫**，stream 約 50
 
 | 方案 | 做法 | 疑慮 |
 |---|---|---|
-| **B1（主力）** | 監控程式偵測 G / F 後自動：重開 CDC → 處理 BQ 舊資料 → backfill → 逐筆比對。觸發條件是「CDC 被關掉」這個確定事實，誤判率低 | 權限依範圍：表層級 CDC（F1 / F2，`sys.sp_cdc_enable_table`）需該 DB 的 **db_owner**；DB 層 CDC 與使用者對應（G，`sys.sp_cdc_enable_db`）需 **sysadmin**；BQ 需 dataEditor；需防呆與完整 log |
-| B2（權限退路） | 監控程式偵測 + 通知，維運人員跑一支 SQL（`02` 或 `05 MODE=fix`），backfill / 清殘留 / 比對由監控程式自動完成（Phase 7 選項 A） | 恢復時間取決於人；監控程式不需 DB 高權限 |
-| B3 / B4 | 縮短偵測週期；配合客戶重建時段待命 | 輔助 |
+| **B1（主力）** | 完全不需人：「重開 CDC」也自動化（三種做法見下表），其餘由自動整個重來完成（5.5，**已實測**）。觸發條件是「DB 被重建 / CDC 被關掉」這個確定事實，誤判率低 | 「重開 DB 層 CDC 與使用者對應」需 **sysadmin** 等級（G，`sys.sp_cdc_enable_db`）；表層級 CDC（F1 / F2）需 **db_owner** |
+| B2（權限退路） | 監控程式偵測 + 通知，維運人員跑一支 SQL（`02` 或 `05 MODE=fix`），清空 / backfill / 比對由整個重來 Job 自動完成（**已實測**，3a） | 恢復時間取決於人；監控程式不需 DB 高權限 |
+| B3（備援） | 從 GCP 定期直接讀取來源 DB，整批寫入 BigQuery，不依賴 CDC；可與 Datastream 並存（例如每天整批對帳一次） | 資料延遲；DB 重建時讀取帳號的使用者對應也會消失，需客戶重建腳本建回或提供伺服器層級讀取權限；大表全量讀取要排離峰（未實測，見 scenarios.md 議題 7） |
+
+讓「重開 CDC」也自動化（B1）的三種做法（scenarios.md 議題 6）：
+
+| 做法 | 高權限在誰手上 | 客戶配合 | 狀態 |
+|---|---|---|---|
+| 給監控程式 sysadmin 帳號 | GCP 端程式 | 交出伺服器層級高權限帳號（多數企業不同意） | 技術上可行（Cloud SQL 上用 `sqlserver` 驗證過指令） |
+| 客戶重建腳本最後加 `sp_cdc_enable_db` / `enable_table`（= A3） | 客戶自己的腳本 | 修改腳本 | 3b 實測：重建後 8 秒重開 CDC，監控以 `DB_REBUILT` 觸發，完全自動 |
+| 客戶 DB 伺服器上的 SQL Server Agent 排程（每 1–5 分鐘檢查 `is_cdc_enabled`，沒開就開） | 客戶自己的伺服器 | 允許安裝一次排程；不改流程、不交權限 | 未實測（需在客戶地端驗證；job 需以 sysadmin 等級身分執行 `sp_cdc_enable_db`，由客戶 DBA 建立即可） |
 
 ### 5.3 待實測：不清 BigQuery 表的 backfill
 
@@ -179,10 +187,10 @@ backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更�
 │        └─ 否 → A1（MERGE）
 └─ 否 → 願意在腳本最後加一步？
          ├─ 是 → A3
-         └─ 否 → 能給 sysadmin 等級帳號？
+         └─ 否 → 能給 sysadmin 等級帳號，或讓我們裝自動開 CDC 的 Agent 排程？
                   ├─ 是 → B1（全自動修復）
                   └─ 否 → B2（偵測 + 一鍵修復）
-所有路徑：導入監控程式
+所有路徑：導入監控程式；B3（GCP 整批拉）可作為任何路徑的備援 / 對帳
 ```
 
 ## 6. 監控程式
@@ -197,20 +205,27 @@ backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更�
 | `F` | 表沒開 CDC 或 capture instance 缺欄位 | 無；log 列出層級 2 步驟 | ✅ F1、F2、F3 |
 | `DATA_GAP` | BQ 筆數少於來源（比對 pk ≤ BQ 最大 pk 的範圍） | 無；提示 backfill | ✅ G、F2 |
 | `SOURCE_DOWN` | 來源整台連不上 | 無 | 單元測試（C 未實測） |
-| `G`（`AUTO_RESYNC` 開啟） | 同 G | **觸發整個重來 Job**（Job 等 CDC 恢復） | 單元測試；端到端待做 |
-| `G_WAITING_FOR_CDC` | Job 執行中、來源 CDC 未恢復 | 無（ERROR，提醒跑 sql/02） | 單元測試 |
-| `DB_REBUILT` | DB 建立時間晚於上次成功整個重來 | 觸發整個重來 Job | 單元測試；端到端待做 |
+| `G`（`AUTO_RESYNC` 開啟） | 同 G | **觸發整個重來 Job**（Job 等 CDC 恢復） | ✅ 端到端 3a（2026-11-30） |
+| `G_WAITING_FOR_CDC` | Job 執行中、來源 CDC 未恢復 | 無（ERROR，提醒跑 sql/02） | ✅ 端到端 3a |
+| `DB_REBUILT` | DB 建立時間晚於上次成功整個重來 | 觸發整個重來 Job | ✅ 端到端 3b（2026-11-30） |
 | `DATA_GAP` / `STREAM_LOST_RECORDS`（`AUTO_RESYNC` 開啟） | 來源 CDC 正常但資料不對 | 觸發整個重來 Job（30 分鐘冷卻） | 單元測試；端到端實測中**因盲點未觸發** |
 | `RESYNC_IN_PROGRESS` | Job 執行中 | 無 | 單元測試 |
 
 整個重來 Job 本身：雲端手動觸發實測成功（2026-11-27，約 2.5 分鐘，orders 886 / 886 逐筆一致）。
+
+端到端實測（v3，2026-11-30，`AUTO_RESYNC = true`，人只跑 `sql/02`）：
+
+| 情況 | 觸發 | DB 重建 → 比對一致 | 結果 |
+|---|---|---|---|
+| 3a 重建後 10 分鐘才重開 CDC | 下一輪監控 `G` → Job 等待（不動 BQ）→ CDC 恢復後自動整個重來 | 約 13 分鐘（含等人工 10 分鐘） | 894 / 894 逐筆一致，之後 `HEALTHY` 不重複觸發 |
+| 3b 重建後 8 秒就重開 CDC（v2 盲點） | 下一輪監控 `DB_REBUILT`（DB 建立時間判斷）→ 自動整個重來 | 約 7 分鐘，完全不需人 | 899 / 899 逐筆一致，之後 `HEALTHY` 不重複觸發 |
 
 ### 6.2 已知限制與改進項目
 
 | 項目 | 類型 | 優先 |
 |---|---|---|
 | F3 與 `FAILED_PERMANENTLY` 的 log 手動步驟需更新（RunStream） | 程式 | 高（避免維運人員照錯誤步驟操作） |
-| ~~遺失最新資料時筆數比對抓不到（Phase 7 端到端實測發現）~~ → 以 `DB_REBUILT` / G 觸發整個重來補上 | 盲點 | 已修正，待端到端驗證 |
+| ~~遺失最新資料時筆數比對抓不到（Phase 7 端到端實測發現）~~ → 以 `DB_REBUILT` / G 觸發整個重來補上 | 盲點 | ✅ 已修正並端到端驗證（2026-11-30） |
 | 讀 Datastream stream log 判斷真正原因；交叉檢查網路問題 | 程式 | 中 |
 | `FAILED` 改為只記錄不 resume（Datastream 會自己重試），`PAUSED` 才 resume | 程式 | 中 |
 | 抓不到 BQ 多出來的殘留資料（需「連續多輪多出」判斷，要保存狀態） | 盲點 | 中 |
@@ -234,7 +249,7 @@ backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更�
 
 ## 8. 待客戶確認
 
-見 [customer-questions.md](customer-questions.md)：重建原因與頻率、資料規模、無主鍵的表、BigQuery 可接受的延遲與空窗、權限與維運人力。
+見 [customer-questions.md](customer-questions.md)：重建原因與頻率、資料規模、無主鍵的表、BigQuery 可接受的延遲與空窗、權限與維運人力、重建時是否重建帳號權限（決定 B3）、能否安裝自動開 CDC 的排程（決定 B1 做法）。
 
 ## 附錄 A：恢復 SOP
 
@@ -253,8 +268,8 @@ backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更�
 
 | 步驟 | 工具 | 需要的權限 | 監控程式能否接手 |
 |---|---|---|---|
-| backfill | Datastream API `start_backfill_job` | `roles/datastream.admin`（監控 SA 已有） | ✅ 可以（Phase 7 選項 A） |
-| 清 BQ 殘留資料 | BigQuery `DELETE` / `TRUNCATE` | `cdc_poc` dataset 的 `bigquery.dataEditor` | ✅ 可以（Phase 7 選項 A） |
+| backfill | Datastream API `start_backfill_job` | `roles/datastream.admin` | ✅ 已完成（整個重來 Job） |
+| 清 BQ 殘留資料 | BigQuery `DELETE` / `TRUNCATE` | `cdc_poc` dataset 的 `bigquery.dataEditor`（只給 Job 的 SA） | ✅ 已完成（整個重來 Job） |
 | 比對 | SQL Server `COUNT` + BigQuery 查詢 | 監控帳號 `SELECT ON SCHEMA::dbo`、BQ dataViewer（已有） | ✅ 已在做（`DATA_GAP`） |
 | 開表層級 CDC（F1、F2） | `sys.sp_cdc_enable_table` | 該 DB 的 **db_owner** | ⚠️ 給 db_owner 即可 |
 | 開 DB 層 CDC、重建使用者對應（G） | `sys.sp_cdc_enable_db`（Cloud SQL：`msdb.dbo.gcloudsql_cdc_enable_db`）、`CREATE USER` | **sysadmin**（Cloud SQL：`sqlserver`）；DB 重建後監控帳號自己的使用者對應也消失，必須用伺服器層級帳號 | ⚠️ 技術上可以，客戶多半不給 |
@@ -268,7 +283,7 @@ backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更�
 | db_owner | 人跑 `02`，其餘自動 | 全自動 | 人工 |
 | sysadmin | 全自動 | 全自動 | 人工 |
 
-（「其餘自動」= backfill、清殘留、比對，Phase 7 選項 A 開發中。）
+（「其餘自動」= 清空、backfill、比對，由整個重來 Job 完成，2026-11-30 端到端實測成功。G 的「人跑 `02`」也可改由客戶重建腳本或客戶端 Agent 排程代做，見 5.2。）
 
 ## 附錄 B：產出物
 

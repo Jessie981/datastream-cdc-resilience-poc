@@ -245,7 +245,7 @@ Cloud Scheduler ──(OIDC)──▶ Cloud Run 監控服務
    - image build 實際做法（使用者硬碟只剩約 46GB，要求不留痕跡）：沿用既有 colima profile `sonar`（`colima start sonar`，用 `DOCKER_HOST=unix:///Users/jessie.kuo/.colima/sonar/docker.sock`），`DOCKER_BUILDKIT=0` 舊版 builder（不留 BuildKit 快取），臨時 `DOCKER_CONFIG` 登入（不寫進 `~/.docker/config.json`）；push 後只刪 build 前快照沒有的 image、`fstrim`、`colima stop sonar`、`docker context use default`，並重建被 colima stop 移除的 `colima-sonar` context。docker push 到 Artifact Registry 沒有被 VPC-SC 擋
    - ✅ **Phase 2 驗證完、寫 Phase 3 之前，先手動測一次情境 G**（已完成，結果見「情境 G 實測結果」）（客戶實際問題）：記錄 Datastream 的實際反應（stream state、object 錯誤訊息、BigQuery 變化）與 `06` 在 Cloud SQL 上能否執行。Phase 3 的偵測邏輯依此結果設計。
 5. Phase 5（進行中）：`docs/scenarios.md`：情境 A–G 測試步驟、層級 2 / 3 手動恢復手冊、SQL Server 與 BigQuery 比對查詢、紀錄表（含層級 2 vs 3 耗時比較）
-6. Phase 6（草稿完成 2026-11-25，待客戶回覆後定案）：**分析報告**：技術版 `docs/report.md`；給 PM / 客戶的精簡版為 Claude Docs 分享文件「Datastream CDC 斷線 PoC 結論與建議」（https://claude.ai/artifact/2DdKzW37RQy8eNp7GC5aQs ，預設私人，需使用者自行分享）（**正式版本是 `docs/report-summary.md`** + `docs/images/decision-flow.png`，線上版是分享用副本；任一邊有改，同一次就要同步另一邊）；待客戶確認的問題 `docs/customer-questions.md`
+6. ✅ Phase 6（2026-11-25 草稿、2026-11-30 定稿；客戶回覆後再更新方案定案部分）：**分析報告**：技術版 `docs/report.md`；給 PM / 客戶的精簡版為 Claude Docs 分享文件「Datastream CDC 斷線 PoC 結論與建議」（https://claude.ai/artifact/2DdKzW37RQy8eNp7GC5aQs ，預設私人，需使用者自行分享）（**正式版本是 `docs/report-summary.md`** + `docs/images/decision-flow.png`，線上版是分享用副本；任一邊有改，同一次就要同步另一邊）；待客戶確認的問題 `docs/customer-questions.md`
    - **先盤點 `docs/scenarios.md`「待討論議題」**（使用者要求最後一起討論），例如：Datastream 錯誤代碼會誤導人（G：`SQLSERVER_MISSING_DATABASE`、A：`WRONG_HOSTNAME`）→ 錯誤代碼對照表、監控程式交叉檢查
    - 各情境實測結果：能否自動恢復、恢復耗時、資料遺漏 / 重複、BigQuery 停擺時間
    - 情境 G 建議：比較「改更新流程」「更新流程最後自動重建 CDC + backfill」「改整批匯入」的成本、複雜度、風險，給出推薦方案
@@ -261,7 +261,7 @@ Cloud Scheduler ──(OIDC)──▶ Cloud Run 監控服務
      - **盲點（端到端實測發現，已記入 `docs/scenarios.md` 待討論議題 5）**：遺失的是最新資料時，筆數比對（pk ≤ BQ 最大 pk）抓不到；有持續寫入時延遲 1–2 輪，**沒有新寫入時永遠抓不到**。改進方向：記住「剛發生過 G」→ CDC 恢復就直接觸發整個重來（對應主管想法）／比對總筆數持續不一致／寫標記資料
      - **端到端實測（2026-11-27 16:00–16:46）**：監控程式判定 `G` 正確且未亂動；人工 `02` 後 8 輪都 `HEALTHY`，**未觸發整個重來**，BQ 實際少 8 筆（DB 重建後 5 筆 + CDC 重開後 3 筆：Datastream 自動恢復時從恢復當下位置讀，跳過中間變更）。→ **「記住剛發生過 G，CDC 恢復就直接整個重來」升級為必做**（需在 Cloud Run 外存狀態）
      - ✅ 手動觸發雲端 Job 驗證（2026-11-27 17:34）：約 2.5 分鐘、orders 886 / 886 逐筆一致，Job 在雲端正常運作
-     - ✅ **補盲點程式完成（2026-11-30）**：44 個單元測試通過（Python 3.12）；Terraform validate 通過。**待做：build v3、apply、手動跑一次 Job 當基準、端到端實測、更新報告**
+     - ✅ **補盲點完成並端到端驗證（2026-11-30）**：v3 部署、基準 Job 12:18；**3a 慢慢修**（G → 自動觸發 Job 等待 → 人工 02 → Job 自動整個重來，894/894 逐筆一致）、**3b 馬上修**（重建 8 秒後就重開 CDC，監控以 `DB_REBUILT` 觸發，899/899 逐筆一致），兩者都在下一輪監控（≤ 5 分鐘）觸發、成功後不重複觸發。詳見 `docs/scenarios.md`。✅ 報告已定稿（2026-11-30，含議題 6、7：B1 三種重開 CDC 做法、B3 從 GCP 整批拉）
        - 實作細節：DB 年齡用 `DATEDIFF(SECOND, create_date, GETDATE())` 在 SQL Server 端算（與時區無關），與「上次成功整個重來距今分鐘數」比較；`job_ops.status()` 回傳 (running, 上次任何開始, 上次成功開始)；冷卻只用「上次任何開始」且只套用在推測型觸發（DATA_GAP / LOST_RECORDS / G_SOURCE_RECOVERED），G / DB_ACCESS_DENIED / DB_REBUILT 不受冷卻；新判定 `DB_REBUILT`、`G_WAITING_FOR_CDC`；Job 步驟 1 等待模式（`_source_not_ready`，有單元測試）
      - **下次（補盲點，2026-11-27 討論定案）**：不另存狀態，改成「**偵測到 G 就立刻啟動整個重來 Job，由 Job 等 CDC 恢復**」——Job 正在執行本身就是記憶
        - `app/resync.py`：步驟 1 改為等待模式：來源 DB / 表 CDC 未恢復時每 30 秒檢查一次，最多 `WAIT_FOR_CDC_MIN`（預設 120 分鐘），恢復後才繼續清空 → backfill → 比對；逾時則結束並寫 ERROR log（**等待期間絕不動 BigQuery**）
@@ -273,8 +273,8 @@ Cloud Scheduler ──(OIDC)──▶ Cloud Run 監控服務
        - 單元測試：G 觸發 / 等待中不重複觸發 / 冷卻 / 開關關閉維持原行為
        - 預估：寫程式 + 單元測試約 1 小時（不用開機）；build v3 + apply 約 30 分鐘；端到端實測約 1 小時（要開機）
        - 之後：更新報告（正式版本 + 線上版 + 技術版），把「偵測 → 自動整個重來」寫成 Plan B 核心流程
-     4. 端到端實測：DB 重建 → 人跑一支 SQL → 其餘全自動
-     5. 更新報告（正式版本 `docs/report-summary.md` + 線上版 + `docs/report.md`）：把「偵測 → 自動整個重來」寫成 Plan B 核心流程，補上工具說明
+     4. ✅ 端到端實測：DB 重建 → 人跑一支 SQL → 其餘全自動（2026-11-30）
+     5. ✅（2026-11-30）更新報告（正式版本 `docs/report-summary.md` + 線上版 + `docs/report.md`）：把「偵測 → 自動整個重來」寫成 Plan B 核心流程，補上工具說明
    - 權限：監控 / Job 的 SA 需 `cdc_poc` dataset 層級 `bigquery.dataEditor`（TRUNCATE）、既有 Datastream Admin；DB 只需 monitor 唯讀帳號
    - 不清表 backfill（避免 BQ 空窗）列為後續優化，不在本 Phase 必做
    - F3 維持人工（重建 capture instance 會 `FAILED_PERMANENTLY`）
