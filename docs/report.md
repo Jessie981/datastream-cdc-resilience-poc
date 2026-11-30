@@ -45,6 +45,7 @@ IaC 全部以 Terraform 管理，可一鍵開關機 / 刪除 / 重建（`/poc-po
 | **F1** 表刪除重建 | ❌ **完全沒察覺** | 第一輪判定 `F` | ❌ 人工：重開 CDC → **清 BQ 表** → backfill | ⚠️ 不清 BQ 會**殘留 95 筆舊資料**；清表後 864 筆一致 |
 | **F2** 新增資料表 | ❌ **不知道新表存在** | 判定 `F`，開 CDC 後判定 `DATA_GAP` | ❌ 人工：開 CDC → backfill | ⚠️ 開 CDC 後**原有資料不會自動 backfill**；backfill 後 102 筆一致 |
 | **F3** 加欄位 | ❌ **完全沒察覺** | 判定 `F`（缺欄位） | ❌ 人工：重建 capture instance → **stream `FAILED_PERMANENTLY`** → RunStream → backfill | ⚠️ 筆數正確但新欄位不進 BQ；恢復後 BQ 自動加欄位，865 筆一致 |
+| **H** 改名（2026-11-30） | 欄位：SQL Server 拒絕（Msg 4928）；表：❌ **完全沒察覺**（只有 stream log WARNING `SQL_SERVER_CDC_IGNORED_OBJECTS`）；DB：✅ 約 1 分鐘 `FAILED`（`SQLSERVER_MISSING_DATABASE`） | 表：`HEALTHY`（**盲點**）；DB：誤判為 `G` | 改回原名即自動恢復（表：Datastream 自動補齊；DB：CDC 擷取與 stream 自動恢復） | ✅ 改回後 904 / 909 筆逐筆一致，不需 backfill |
 | **F4** 無主鍵的表 | ❌ 無錯誤 | 跳過（盲點） | —（非斷線） | ⚠️ **自動變 append-only**：來源 10 筆 → BQ 20 筆，直接查詢結果錯誤 |
 | B 帳密失效、C 來源停機、E 超過 retention | 未測 | | | B / C 預期與 A 相同（Datastream 自動重試）；E 只在 stream 停超過 CDC retention（預設 3 天）時發生 |
 
@@ -229,6 +230,7 @@ backfill 會重寫來源每一筆（`datastream_metadata.source_timestamp` 更�
 | ~~遺失最新資料時筆數比對抓不到（Phase 7 端到端實測發現）~~ → 以 `DB_REBUILT` / G 觸發整個重來補上 | 盲點 | ✅ 已修正並端到端驗證（2026-11-30） |
 | 讀 Datastream stream log 判斷真正原因；交叉檢查網路問題 | 程式 | 中 |
 | `FAILED` 改為只記錄不 resume（Datastream 會自己重試），`PAUSED` 才 resume | 程式 | 中 |
+| 表改名時新表名被 Datastream 忽略，監控 `HEALTHY`（情境 H）→ 比對「有 CDC 的表」vs「stream object 清單」，或讀 stream log `SQL_SERVER_CDC_IGNORED_OBJECTS` | 盲點 | 中（依客戶是否會改表名） |
 | 抓不到 BQ 多出來的殘留資料（需「連續多輪多出」判斷，要保存狀態） | 盲點 | 中 |
 | 無主鍵 / 複合主鍵的表不做筆數比對 | 盲點 | 依客戶盤點結果 |
 | BQ 表剛建立且為空時，筆數比對會跳過 | 盲點 | 低 |

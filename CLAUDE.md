@@ -218,6 +218,12 @@ Cloud Scheduler ──(OIDC)──▶ Cloud Run 監控服務
 - 部門的 `cloud-resource-monitor` 會因為 project 內有 Cloud SQL instance 每天告警（門檻 0，關機也算），屬預期內，PoC 結束 destroy 後停止。
 - 不測試時用 `/poc-power off` 關機省錢；測情境 C 時不要用 `off`（stream 與 Scheduler 需持續運作）。
 
+## 客戶定案後再做（2026-11-30 決定）
+
+- **客戶版重開 CDC 腳本**：改寫 `sql/02_enable_cdc.sql` → `sys.sp_cdc_enable_db`（非 Cloud SQL 專用指令）、DB 名參數化、自動找所有有 PK 的表逐一開 CDC、帳號名稱改客戶實際值（含 DB 重建後重建使用者對應）。B2 人工跑、B1「腳本加一步」、B1「Agent 排程」共用同一支。Cloud SQL 無法執行 `sys.sp_cdc_enable_db`，需在客戶環境或自建 SQL Server 驗證。約 1 小時
+- **通知管道**（B2 必要）：PoC 通知 = Cloud Logging 結構化 log；正式導入改串 email / Chat 或 Cloud Monitoring 告警
+- 監控程式補「來源有 CDC 的表 vs Datastream stream object 清單」比對（情境 H 實測：表改名是盲點，2026-11-30；若客戶會改表名才做）
+
 ## 實作階段
 
 1. ✅ Phase 1：provider、backend、APIs、secrets、Cloud SQL、BigQuery（已部署）

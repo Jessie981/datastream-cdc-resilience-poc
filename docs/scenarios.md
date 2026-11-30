@@ -230,17 +230,20 @@ Datastream 的 backfill **需要來源開 CDC**（F2 實測：沒開 CDC 的表 
 
 關鍵在客戶能接受多少延遲（`customer-questions.md` 第 9 題）。✅ 已加入報告方案選項（B3，2026-11-30 定稿）。
 
-### 8. 改名（DB / 表 / 欄位）偵測得到嗎？（主管提問，2026-11-30 記錄，**未實測**）
+### 8. 改名（DB / 表 / 欄位）偵測得到嗎？（主管提問，2026-11-30 實測 ✅）
 
-以下為依 SQL Server CDC 行為與目前監控程式邏輯的**推論**，需實測確認（可列為情境 H）：
+實測紀錄見「情境 H：改名」。結論：
 
-| 改名對象 | SQL Server CDC | Datastream（推論） | 監控程式（依現有程式碼） | 預期結論 |
+| 改名對象 | 實際結果 | Datastream | 監控程式 | 恢復 |
 |---|---|---|---|---|
-| **DB 改名**（`ALTER DATABASE ... MODIFY NAME`） | DB 層 CDC 設定跟著 DB 走，但 capture / cleanup Agent job 的步驟記的是**舊 DB 名**，可能失敗、不再擷取變更 | connection profile / stream 設定的是舊 DB 名 → 連不到 → `FAILED`（預期 `SQLSERVER_MISSING_DATABASE`，與 G 相同） | 用設定的 DB 名查 `sys.databases` 找不到 → `db_exists = False` → **判定 G**；`AUTO_RESYNC` 時會啟動 Job，Job 等不到 CDC 恢復（「database does not exist」），120 分鐘後放棄，**不動 BigQuery**（安全） | **偵測得到**，但會被當成 G；恢復方式不同：改回原名，或更新 Datastream connection profile 的 DB 名 + 監控程式 `DB_NAME` 設定，並確認 CDC job 正常、backfill |
-| **表改名**（`sp_rename`） | CDC 綁 object_id，改名後仍 `is_tracked_by_cdc = 1`，capture instance 名稱還是舊的 | 行為不確定：可能把新表名當新 object、舊 object 消失；新名稱的資料不一定能從舊 capture instance 讀到 | 逐表 CDC 檢查會**通過**（表仍有 CDC）；BigQuery 沒有 `dbo_<新名>` 的表，筆數比對可能跳過 → **可能是盲點** | **最需要實測**；預期處理方式同 F1（對新表名重建 capture instance → backfill；BQ 舊表名的表要手動清掉） |
-| **欄位改名**（`sp_rename ... 'COLUMN'`） | capture instance 記的是舊欄位名 | 預期同 F3：不報錯，新欄位名不會進 BigQuery | 欄位檢查（`cdc.captured_columns` vs `sys.columns`）會發現新欄位名不在 capture instance → **判定 F** | **偵測得到**，處理方式同 F3（重建 capture instance → RunStream → backfill） |
+| **欄位改名** | **SQL Server 直接拒絕**（Msg 4928：`Cannot alter column 'amount' because it is 'REPLICATED'`），開了 CDC 的欄位不能改名 | — | — | 不會發生。客戶若要改名，必須先關該表 CDC → 改名 → 重開 CDC，等同 F3（重建 capture instance） |
+| **資料表改名** | 成功；CDC 仍綁著該表（capture instance `dbo_orders` 指向 `orders_v2`），變更持續被記錄 | **完全沒有錯誤**，stream RUNNING、object 無錯誤；只有 stream log 每 35 秒一筆 WARNING `SQL_SERVER_CDC_IGNORED_OBJECTS`（找不到 capture instance `dbo_orders_v2`）→ 新表名被**忽略**，資料不進 BigQuery | **`HEALTHY`（盲點確認）**：新表有 CDC → 逐表檢查通過；BQ 沒有 `dbo_orders_v2` → 筆數比對跳過 | 改回原名 → Datastream 自動補齊改名期間的變更，逐筆一致。若要保留新名稱：需以新名稱重建 capture instance（預期同 F3 會 `FAILED_PERMANENTLY`）+ backfill，BQ 舊表名的表要手動處理（未實測） |
+| **資料庫改名** | 成功；CDC 擷取排程改名後一直「Unable to connect」，**停止擷取**（改名後寫入的資料不在 change table） | 約 1 分鐘內 `FAILED`，`SQLSERVER_MISSING_DATABASE` | 判定 **G**（`db_missing`）；但 log 列的手動步驟（跑 `sql/02`）**不適用**（DB 只是換名字，不是重建） | 改回原名 → CDC 擷取自動恢復並補擷取、stream 自動回到 RUNNING，逐筆一致，不需 backfill。Terraform plan 無 drift |
 
-實測估計：開機 + 三種改名各測一次約 1–1.5 小時。若表改名確認是盲點，監控程式可加檢查：「Datastream 的 stream object 清單」與「來源實際表清單」不一致就告警。
+改進方向：
+- 監控程式加檢查：**來源有 CDC 的表** vs **Datastream stream object 清單**不一致就告警（可抓表改名、也可抓 F2 新表未被收進來）；或讀 Datastream stream log 的 `SQL_SERVER_CDC_IGNORED_OBJECTS`
+- G 判定時區分「DB 不存在但有其他名稱的 DB 帶有同樣的 CDC 設定」→ 提示「疑似改名」而非「重建」（低優先：客戶不常改 DB 名）
+- `AUTO_RESYNC` 開啟時，DB 改名會被當成 G 觸發 Job；Job 等不到 `pocdb` 恢復（「database does not exist」），最多 120 分鐘後放棄，不動 BigQuery → 安全
 
 ### 4. 從 PoC 規模放大到客戶規模
 
@@ -341,6 +344,40 @@ Datastream 的 backfill **需要來源開 CDC**（F2 實測：沒開 CDC 的表 
 3. 從 DB 重建到資料一致：3a 約 13 分鐘（含等人工 10 分鐘）、3b **約 7 分鐘**（PoC 資料量；客戶大表的 backfill 會更久）。
 4. 防呆都有發揮：CDC 沒恢復時 Job 等待不動 BigQuery；Job 執行中不重複觸發；整個重來成功後不會再被 DB 建立時間觸發。
 5. Job 等待期間的原因會隨進度更新（DB 層 CDC 未開 → 使用者對應消失 → OK），方便維運人員判斷卡在哪一步。
+
+---
+
+## 情境 H：改名（2026-11-30）
+
+基準：orders 899 / 899 一致。`AUTO_RESYNC = false`（只觀察偵測），手動觸發監控。
+
+### H1 欄位改名
+
+| 時間（台灣） | 事件 |
+|---|---|
+| 14:50:30 | `sp_rename 'dbo.orders.amount', 'total_amount', 'COLUMN'` → **Msg 4928 `Cannot alter column 'amount' because it is 'REPLICATED'`**，未變更 |
+
+### H2 資料表改名
+
+| 時間（台灣） | 事件 |
+|---|---|
+| 14:50:41 | `sp_rename 'dbo.orders', 'orders_v2'` 成功；寫入 3 筆、UPDATE 1 筆。`orders_v2.is_tracked_by_cdc = 1`，capture instance `dbo_orders` 指向 `orders_v2` |
+| 14:52:46 | 監控 `HEALTHY` |
+| 14:54:56 起 | Datastream stream log 每 35 秒 WARNING `SQL_SERVER_CDC_IGNORED_OBJECTS`：「CDC capture instance dbo_orders_v2 for table dbo.orders_v2 was not found」 |
+| 14:57:29 | stream RUNNING、object 清單沒有 `orders_v2`、無錯誤；BQ 仍 899（3 筆沒進來）；監控 `HEALTHY`（14:55:03） |
+| 14:58:13 | 改回 `orders`，寫入 2 筆 |
+| 15:00:43 | BQ 904 / 904，筆數、PAID 筆數、ID 總和、金額總和全部一致（改名期間的 3 筆自動補上） |
+
+### H3 資料庫改名
+
+| 時間（台灣） | 事件 |
+|---|---|
+| 15:01:23 | `SINGLE_USER` → `MODIFY NAME = pocdb_renamed` → `MULTI_USER`；寫入 3 筆 |
+| 15:02:51 | stream `FAILED`（`SQLSERVER_MISSING_DATABASE`）；監控判定 `G`（`db_missing`），手動步驟寫的是 G 的層級 3（不適用） |
+| 15:03 | CDC capture job 歷史：「Unable to connect to SQL Server '(local),1433'」（job step 的 database_name 已自動改成 `pocdb_renamed`）；change table 沒有改名後的 3 筆 |
+| 15:04:04 | 改回 `pocdb`，寫入 2 筆 |
+| 15:05:15 | stream 自動回到 RUNNING；change table 補上 40745–40749 |
+| 15:06:54 | BQ 909 / 909，筆數、PAID 筆數、ID 總和、金額總和全部一致；之後 `terraform plan` 無變更 |
 
 ---
 
